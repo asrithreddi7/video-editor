@@ -40,8 +40,12 @@ def _chunk(words, max_words=4, max_chars=20):
 
 
 def build_ass(words_out: list, captions: dict, title: dict,
-              width: int, height: int, duration: float) -> str:
-    """words_out: source words already mapped to output time (or raw if no cuts)."""
+              width: int, height: int, duration: float,
+              statements: list = None) -> str:
+    """words_out: source words already mapped to output time (or raw if no cuts).
+
+    title/statements must already be on the OUTPUT timeline (renderv maps them).
+    """
     base = round(min(width, height) * 0.072)
     outline = max(3, round(base / 11))
     margin_v = round(height * 0.24)
@@ -60,6 +64,7 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
 Style: Cap,DejaVu Sans,{base},&H00FFFFFF,{cap_color},&H00000000,&H7F000000,-1,0,0,0,100,100,0,0,1,{outline},2,2,{margin_v},1
 Style: CapHL,DejaVu Sans,{base},{cap_color},{cap_color},&H00000000,&H7F000000,-1,0,0,0,100,100,0,0,1,{outline},2,2,{margin_v},1
 Style: Title,DejaVu Sans,{title_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H7F000000,-1,0,0,0,100,100,2,0,1,{max(4, title_size // 10)},4,8,{round(height * 0.06)},1
+Style: Statement,DejaVu Sans,{round(title_size * 0.72)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,1,0,1,{max(4, title_size // 14)},6,8,{round(height * 0.16)},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -71,6 +76,26 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         t_e = min(duration, t_s + title.get("dur", 2.5))
         text = str(title["text"]).strip().upper()
         events.append(f"Dialogue: 1,{_fmt(t_s)},{_fmt(t_e)},Title,,0,0,0,,{text}")
+
+    for st in statements or []:
+        text = str(st.get("text", "")).strip()
+        if not text:
+            continue
+        s_s = float(st["at"])
+        s_e = min(duration, s_s + st.get("dur", 5.0))
+        if s_e - s_s < 0.5:
+            continue
+        src = str(st.get("source", "")).strip()
+        if src:
+            small = max(18, round(title_size * 0.42))
+            normal = round(title_size * 0.72)
+            body = (text +
+                    f"{{\\fs{small}\\i1}}\\N— {src}"
+                    f"{{\\i0\\fs{normal}}}")
+        else:
+            body = text
+        body = "{\\fad(250,250)}" + body
+        events.append(f"Dialogue: 3,{_fmt(s_s)},{_fmt(s_e)},Statement,,0,0,0,,{body}")
 
     if captions and captions.get("enabled") and words_out:
         chunks = _chunk(words_out)

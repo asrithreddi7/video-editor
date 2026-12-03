@@ -68,6 +68,86 @@ def _esc(p: str) -> str:
     return p.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
 
 
+# B-roll prompts are written as stock-search phrases; strip style noise.
+_STYLE_DROP = {
+    "photorealistic", "photo", "realistic", "cinematic", "vertical",
+    "composition", "film", "grain", "shot", "style", "no", "text",
+    "watermark", "logo", "closeup", "close", "up", "faces", "face",
+    "people", "lighting", "lit", "named", "source", "illustrating",
+    "illustration", "clear", "focal", "point", "well", "subject",
+    "subtitles", "gibberish", "letters", "typed", "aspect", "ratio"}
+
+
+def stock_query(prompt: str) -> str:
+    """3-8 literal words for a stock-footage search."""
+    import re
+    words = [w for w in re.sub(r"[^\w'\-]+", " ", prompt).split()
+             if w.lower() not in _STYLE_DROP][:8]
+    return " ".join(words) or prompt[:60]
+
+
+def build_stock_clip(path: str, d: float, info: dict,
+                     out: pathlib.Path) -> None:
+    """Normalize real footage to source dims/duration: center-crop to frame,
+    loop if shorter than the window, drop its audio, crossfade the edges."""
+    w, h, fps = info["w"], info["h"], info["fps"]
+    vf = (f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+          f"setsar=1,fps={fps:.3f},format=yuv420p,"
+          f"fade=t=in:st=0:d=0.25,"
+          f"fade=t=out:st={max(0.0, d - 0.25):.3f}:d=0.25")
+    _run(["ffmpeg", "-y", "-stream_loop", "-1", "-i", path, "-vf", vf,
+          "-t", f"{d:.3f}", "-an",
+          "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", str(out)])
+
+
+def gather_broll(items: list, workdir: pathlib.Path, info: dict) -> dict:
+    """Resolve each B-roll item to an overlay clip:
+    real stock VIDEO -> stock PHOTO (Ken-Burns) -> AI-generated still.
+    Any step failing just drops to the next — never fatal."""
+    if not items:
+        return {}
+    workdir.mkdir(parents=True, exist_ok=True)
+    clips, imgs = {}, {}
+    try:
+        import media                      # stock video/photo/quote fetchers
+    except ImportError:
+        media = None
+    for i, item in enumerate(items):
+        d = float(item.get("dur", 4.0))
+        q = stock_query(item.get("prompt", ""))
+        if media:
+            try:
+                vid = media.find_video(q, workdir)
+            except Exception as e:  # noqa: BLE001
+                print(f"stock video[{i}] {type(e).__name__}: {str(e)[:120]}")
+                vid = None
+            if vid and vid.get("path"):
+                try:
+                    clip = workdir / f"broll_{i}.mp4"
+                    build_stock_clip(vid["path"], d, info, clip)
+                    print(f"broll[{i}] stock VIDEO: {vid.get('source')} "
+                          f"({q!r})")
+                    clips[i] = str(clip)
+                    continue
+                except Exception as e:  # noqa: BLE001
+                    print(f"stock clip[{i}] encode failed: {str(e)[:120]}")
+            try:
+                img = media.find_image(q, workdir)
+            except Exception as e:  # noqa: BLE001
+                print(f"stock photo[{i}] {type(e).__name__}: {str(e)[:120]}")
+                img = None
+            if img and img.get("path"):
+                print(f"broll[{i}] stock PHOTO: {img.get('source')} ({q!r})")
+                imgs[i] = img["path"]
+                continue
+        # REAL media only — no AI-generated imagery. If nothing real matches,
+        # the shot is dropped and the footage simply plays.
+        print(f"broll[{i}] no real media found for {q!r} — skipped")
+    if imgs:
+        clips.update(build_broll_clips(items, imgs, info, workdir))
+    return clips
+
+
 def build_broll_clips(items, images, info, workdir: pathlib.Path) -> dict:
     """Ken-Burns clip per B-roll item: {index: clip_path}."""
     clips = {}
@@ -111,24 +191,27 @@ def render(source: str, plan: dict, words: list, out_path: str,
     out_dur = sum(e - s for s, e in segs)
     workdir.mkdir(parents=True, exist_ok=True)
 
-    # ── B-roll clips ────────────────────────────────────────────────────────
+    # ── B-roll: stock video → stock photo → AI still, per item ─────────────
     broll_items = plan.get("broll") or []
-    broll_imgs = {}
-    if broll_items:
-        import broll as broll_gen
-        broll_imgs = broll_gen.generate(broll_items, workdir)
-    clips = (build_broll_clips(broll_items, broll_imgs, info, workdir)
-             if broll_imgs else {})
+    clips = gather_broll(broll_items, workdir, info)
 
     # ── captions + title (output timeline) ──────────────────────────────────
     words_out = words_to_output(words, cuts)
     cap = plan.get("captions")
     title = plan.get("title")
+    if title:                       # plan times are SOURCE — map them
+        title = dict(title, at=round(map_t(float(title["at"])), 2))
+    statements = []
+    for st in plan.get("statements") or []:
+        st = dict(st, at=round(map_t(float(st["at"])), 2))
+        if st["at"] < out_dur - 0.5:
+            statements.append(st)
     ass_path = None
-    if (cap and cap.get("enabled") and words_out) or title:
+    if (cap and cap.get("enabled") and words_out) or title or statements:
         ass_path = workdir / "captions.ass"
         ass_path.write_text(build_ass(words_out, cap, title,
-                                      info["w"], info["h"], out_dur))
+                                      info["w"], info["h"], out_dur,
+                                      statements=statements))
 
     # ── inputs: 0 = source, 1..n = broll clips, then optional music ─────────
     inputs = ["-i", source]

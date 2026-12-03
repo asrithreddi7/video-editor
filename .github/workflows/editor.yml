@@ -34,7 +34,13 @@ jobs:
       TG_CHAT: ${{ secrets.TG_CHAT }}
       STATE_TOKEN: ${{ secrets.STATE_TOKEN }}
       STATE_REPO: asrithreddi7/video-editor-state
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      # Optional free upgrades — comma-separated lists rotate keys on 429s.
+      # All optional: the pipeline runs without any of them.
+      GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+      OPENROUTER_API_KEYS: ${{ secrets.OPENROUTER_API_KEYS }}
+      GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
+      PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+      PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
       TG_BASE: http://127.0.0.1:8081
       WHISPER_MODEL: small
       HF_HOME: /home/runner/.cache/huggingface

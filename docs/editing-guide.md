@@ -6,14 +6,22 @@ operational version of these rules; this document is the full doctrine.
 
 ## What the AI sees
 
-1. **Word-level transcript** (Whisper `small`, timestamps every word) — this
-   is the source of truth for every timestamp: cuts, captions, B-roll windows.
-2. **Evenly spaced stills** (8 frames, 384px) — when a Groq key is present the
-   plan is made by a *vision* model that can see lighting, location, framing
-   and whether the picture is static or busy. The transcript still owns time;
-   frames only inform *where visuals help* and *what the B-roll should look like*.
-3. **The instruction history** — everything you typed, newest last. Explicit
+1. **Word-level transcript** (Whisper `small`, timestamps every word) — the
+   source of truth for every timestamp: cuts, captions, B-roll windows.
+2. **The video itself** — when a Gemini key is present the actual video file
+   is uploaded to the Gemini Files API and the planner *watches* it. Bigger
+   than 300 MB, or no Gemini key → 8 evenly-spaced 384px keyframes ride along
+   for whichever vision model answers (OpenRouter free video models, Groq
+   llama-4-scout). Transcript still owns time; visuals inform *where helps*
+   and *what the B-roll should look like*.
+3. **Sourced statements** — quotes fetched from Wikiquote/Wikipedia on the
+   topic (no key needed), so statement cards cite real sources.
+4. **The instruction history** — everything you typed, newest last. Explicit
    instructions always beat defaults.
+
+Providers are a chain — Gemini → OpenRouter → Groq → pollinations — and every
+`*_API_KEYS` secret accepts a comma-separated list whose keys rotate when one
+hits its rate limit, so adding free keys from more accounts raises the ceiling.
 
 ## The cut doctrine
 
@@ -43,10 +51,14 @@ operational version of these rules; this document is the full doctrine.
   lines stay on plain footage. Plenty of the video stays plain.
 - **Never** cover the hook or an emotional peak; never match-cut B-roll over
   a face mid-sentence.
-- Prompts: photorealistic, vertical-friendly, one named light source, no text
-  in image, no close-up faces, grounded in the actual location the frames show.
-- Engine: RealVisXL V5 stills on the free HF imagegen Space, animated with a
-  slow Ken-Burns push. If quota runs out the render simply skips B-roll.
+- Prompts: literal 3-8 word stock-search phrases (the fetcher searches Pexels,
+  Pixabay, Wikimedia Commons, Internet Archive, Openverse, NASA for REAL
+  footage/photos). **AI-generated imagery is forbidden** — the facts in this
+  content need real, verifiable visuals. For factual/archival claims prefer
+  archival phrasing ("1960s archive street", "nasa earth orbit"); if nothing
+  real matches, the shot is dropped and the footage plays plain.
+- Engine: real clips are normalized (center-crop to frame, looped, edge
+  crossfaded); real photos get a slow Ken-Burns push.
 
 ## Captions & title
 

@@ -25,7 +25,6 @@ import traceback
 SCRIPTS = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
-import broll  # noqa: E402,F401  (ensures HF token resolution works early)
 import plan as planner  # noqa: E402
 import renderv  # noqa: E402
 import state  # noqa: E402
@@ -101,6 +100,8 @@ def plan_text(sess: dict) -> str:
         lines.append(f"🏷 *Title card:* \"{t['text']}\" @ {fmt_t(t['at'])}")
     if p.get("broll"):
         lines.append(f"🎞 *B-roll:* {len(p['broll'])} shots")
+    if p.get("statements"):
+        lines.append(f"📜 *Statements:* {len(p['statements'])} cards")
     m = p.get("music") or {}
     if m.get("track") == "ambient":
         lines.append(f"🎵 *Music:* ambient {int(m['volume'] * 100)}%")
@@ -181,7 +182,21 @@ def handle_video(msg: dict, chat_id: int) -> None:
     tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
     frames = extract_frames(src, info["dur"])
     print(f"{len(frames)} stills for the vision planner")
-    p = planner.build_plan(tr, info["dur"], [], frames=frames)
+
+    # optional extras, each never fatal: real sourced quotes (Wikiquote et al)
+    # and TRUE VIDEO vision (Gemini Files API — the model watches the video)
+    quotes, video_uri = [], None
+    try:
+        import media
+        kws = media.keywords(" ".join(l["text"] for l in tr["lines"])[:6000])
+        quotes = media.find_statements(kws)
+        print(f"{len(quotes)} statements found for '{kws}'")
+    except Exception as e:  # noqa: BLE001
+        print(f"WARN statements: {str(e)[:160]}")
+    if src.stat().st_size <= planner.MAX_VIDEO_MB * 1048576:
+        video_uri = planner.upload_video(str(src))
+    p = planner.build_plan(tr, info["dur"], [], frames=frames,
+                           quotes=quotes, video=video_uri)
 
     sess = {
         "status": "awaiting",
@@ -194,6 +209,8 @@ def handle_video(msg: dict, chat_id: int) -> None:
         "lines": tr["lines"],
         "instructions": [],
         "frames": frames,
+        "quotes": quotes,
+        "video_uri": video_uri,
         "plan": p,
         "plan_msg_id": None,
         "created": time.time(),
@@ -257,7 +274,9 @@ def handle_text(msg: dict, chat_id: int) -> None:
     tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
     p = planner.build_plan({"lines": sess["lines"]}, sess["duration"],
                            sess["instructions"], prev_plan=sess["plan"],
-                           frames=sess.get("frames"))
+                           frames=sess.get("frames"),
+                           quotes=sess.get("quotes"),
+                           video=sess.get("video_uri"))
     sess["plan"] = p
     push_plan_message(sess, chat_id)
     state.save_session(chat_id, sess)
