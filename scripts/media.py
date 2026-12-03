@@ -567,8 +567,12 @@ def _clamp180(s: str) -> str:
     s = re.sub(r"\s+", " ", str(s)).strip()
     if len(s) <= 180:
         return s
-    cut = s[:180].rsplit(" ", 1)[0].rstrip(",;:—–- ")
-    return cut if len(cut) >= 10 else s[:180]
+    head = s[:180]
+    dot = head.rfind(". ")
+    if dot >= 40 and len(head[:dot + 1]) >= 10:
+        return head[:dot + 1].strip()
+    cut = head.rsplit(" ", 1)[0].rstrip(",;:—–- ")
+    return cut if len(cut) >= 10 else head
 
 
 _JUNK = re.compile(r"https?://|ISBN\s*\d|\bRetrieved\b|\bArchived\b"
@@ -638,7 +642,9 @@ def _wikiquote_statements(query: str, limit: int) -> list:
                 continue
             for cand in _line_candidates(line):
                 cands.append((_score(cand), len(cands), cand, title))
-    cands.sort(key=lambda c: (-c[0], c[1]))       # best first, stable order
+    cands.sort(key=lambda c: (-c[0],              # best score first
+                              0 if len(c[2]) <= 180 else 1,  # no truncation
+                              c[1]))               # stable original order
     out, seen = [], set()
     for _, _, text, title in cands:
         key = text.lower()

@@ -42,7 +42,10 @@ jobs:
       PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
       PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
       TG_BASE: http://127.0.0.1:8081
-      WHISPER_MODEL: small
+      # large-v3-turbo: ~3x the accuracy of "small" (accents, names, numbers,
+      # mis-heard words = bad captions AND misplaced cuts). int8 on the runner's
+      # CPU is still realtime-ish; the 1.6 GB download is cached after run 1.
+      WHISPER_MODEL: large-v3-turbo
       HF_HOME: /home/runner/.cache/huggingface
     steps:
       - name: Configured?
