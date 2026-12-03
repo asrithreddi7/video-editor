@@ -370,30 +370,7 @@ def do_render(sess: dict, chat_id: int) -> None:
 
 
 # ── main ─────────────────────────────────────────────────────────────────────
-def main() -> int:
-    if not tg.TG_TOKEN:
-        print("TG_TOKEN missing — editor idle (secrets not set yet)")
-        return 0
-    try:
-        state.clone()
-    except Exception as e:  # noqa: BLE001
-        print(f"::error::state repo unreachable: {e}")
-        return 1
-
-    try:
-        updates = tg.call("getUpdates",
-                          {"offset": state.get_offset() or None,
-                           "timeout": 10,
-                           "allowed_updates": ["message", "callback_query"]},
-                          timeout=40)
-    except tg.TGError as e:
-        print(f"::error::getUpdates failed: {e}")
-        return 1
-
-    if not updates:
-        return 0
-    print(f"{len(updates)} update(s)")
-
+def process_updates(updates: list) -> None:
     for u in updates:
         uid = u.get("update_id", 0)
         try:
@@ -424,6 +401,45 @@ def main() -> int:
         state.set_offset(uid + 1)
         state.push(f"update {uid} processed")
 
+
+def main() -> int:
+    if not tg.TG_TOKEN:
+        print("TG_TOKEN missing — editor idle (secrets not set yet)")
+        return 0
+    try:
+        state.clone()
+    except Exception as e:  # noqa: BLE001
+        print(f"::error::state repo unreachable: {e}")
+        return 1
+
+    # CONTINUOUS poll: keep long-polling getUpdates until the budget runs out
+    # (runs queue up under the concurrency group, so coverage is effectively
+    # non-stop — the user gets answers in seconds, not at the next cron).
+    budget = float(os.environ.get("POLL_SECONDS", "420"))
+    deadline = time.time() + budget
+    polls = 0
+    while True:
+        try:
+            updates = tg.call("getUpdates",
+                              {"offset": state.get_offset() or None,
+                               "timeout": 30,
+                               "allowed_updates": ["message",
+                                                   "callback_query"]},
+                              timeout=45)
+        except tg.TGError as e:
+            if polls == 0:
+                print(f"::error::getUpdates failed: {e}")
+                return 1
+            print(f"WARN getUpdates: {e} — retrying")
+            time.sleep(3)
+            continue
+        polls += 1
+        if updates:
+            print(f"{len(updates)} update(s) [poll #{polls}]")
+            process_updates(updates)
+        if time.time() >= deadline:
+            break
+    print(f"poll budget spent ({polls} polls / {budget:.0f}s)")
     return 0
 
 
