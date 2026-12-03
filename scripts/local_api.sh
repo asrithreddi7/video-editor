@@ -26,11 +26,16 @@ if [ ! -x "$BIN" ]; then
 fi
 
 mkdir -p "$STORAGE"
+# NOTE: current telegram-bot-api uses `--dir` for the working/storage dir
+# (--storage-dir was removed upstream — passing it prints help and exits 1).
 "$BIN" --api-id="$TG_API_ID" --api-hash="$TG_API_HASH" --local \
-  --storage-dir="$STORAGE" --http-port="$PORT" \
+  --dir="$STORAGE" --http-port="$PORT" \
   > "$HOME/tgapi-server.log" 2>&1 &
+SERVER_PID=$!
 
+# fail fast: if the process dies (bad flag / bad credentials) don't wait 30s
 for _ in $(seq 1 30); do
+  kill -0 "$SERVER_PID" 2>/dev/null || break
   code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$PORT/" || true)
   if [ -n "$code" ] && [ "$code" != "000" ]; then
     echo "local Bot API server ready on :$PORT (unlimited file downloads)"
@@ -40,5 +45,6 @@ for _ in $(seq 1 30); do
 done
 
 echo "::error::local Bot API server did not come up"
-tail -20 "$HOME/tgapi-server.log" || true
+echo "--- server process alive: $(kill -0 "$SERVER_PID" 2>/dev/null && echo yes || echo NO) ---"
+cat "$HOME/tgapi-server.log" || true
 exit 1
