@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""tg.py — thin Telegram Bot API client.
+
+Talks to TG_BASE, which is normally https://api.telegram.org but points at
+the local Bot API server (http://127.0.0.1:8081) on the runner — local mode
+means unlimited file downloads and 2000 MB uploads.
+
+All methods raise TGError with Telegram's own description on failure.
+"""
+
+import json
+import os
+import subprocess
+import urllib.error
+import urllib.request
+
+TG_TOKEN = os.environ.get("TG_TOKEN", "")
+TG_BASE = os.environ.get("TG_BASE", "https://api.telegram.org")
+
+
+class TGError(RuntimeError):
+    pass
+
+
+def _url(method: str) -> str:
+    if not TG_TOKEN:
+        raise TGError("TG_TOKEN not set")
+    return f"{TG_BASE}/bot{TG_TOKEN}/{method}"
+
+
+def call(method: str, params: dict = None, timeout: int = 60):
+    """JSON POST (GET for read-only is unnecessary — POST works everywhere)."""
+    data = json.dumps(params or {}).encode()
+    req = urllib.request.Request(
+        _url(method), data=data, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            out = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise TGError(f"{method}: HTTP {e.code} {e.read()[:300]!r}") from None
+    except Exception as e:  # noqa: BLE001 — surface network issues plainly
+        raise TGError(f"{method}: {e}") from None
+    if not out.get("ok"):
+        raise TGError(f"{method}: {out.get('description')}")
+    return out["result"]
+
+
+def send_video(chat_id, path, caption="", reply_markup=None, timeout=1800):
+    """Multipart upload via curl (robust for 100s-of-MB files)."""
+    args = ["curl", "-fsS", "--max-time", str(timeout), "-X", "POST",
+            _url("sendVideo"),
+            "-F", f"chat_id={chat_id}",
+            "-F", f"video=@{path}",
+            "-F", "supports_streaming=true"]
+    if caption:
+        args += ["-F", f"caption={caption[:1000]}"]
+    if reply_markup:
+        args += ["-F", f"reply_markup={json.dumps(reply_markup, ensure_ascii=False)}"]
+    p = subprocess.run(args, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise TGError(f"sendVideo failed: {p.stderr[-300:]}")
+    return json.loads(p.stdout)["result"]
+
+
+def download(file_id: str, dest: str) -> str:
+    """Fetch a file. In local mode getFile returns an absolute runner path
+    (the server already pulled the bytes from Telegram's DC) — just copy it.
+    Falls back to an HTTP download for cloud mode (20 MB cap)."""
+    info = call("getFile", {"file_id": file_id}, timeout=120)
+    fp = info.get("file_path", "")
+    if fp.startswith("/") and os.path.exists(fp):
+        import shutil
+        shutil.copyfile(fp, dest)
+        return dest
+    if not fp:
+        raise TGError("getFile returned no file_path")
+    base = TG_BASE if "127.0.0.1" not in TG_BASE else "https://api.telegram.org"
+    url = f"{base}/file/bot{TG_TOKEN}/{fp}"
+    req = urllib.request.Request(url)
+    with urllib.request.urlopen(req, timeout=600) as r, open(dest, "wb") as f:
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            f.write(chunk)
+    return dest
+
+
+def keyboard(rows):
+    return {"inline_keyboard": rows}

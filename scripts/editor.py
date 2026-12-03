@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""editor.py — one GitHub Actions run = one poll cycle of the video editor.
+
+Flow (all state in the PRIVATE repo, videos never stored anywhere):
+  new video  → download (local Bot API, no size cap) → transcribe (local
+               Whisper) → AI edit plan → sent back with ✅ / 🗑️ buttons
+  any text   → appended to the instruction history, plan regenerated and
+               the plan message re-edited (the "editor tab" conversation)
+  ✅ render  → re-download by file_id → ffmpeg executes the plan → finished
+               MP4 sent back
+  🗑 cancel  → session dropped
+
+Failed renders go back to awaiting with the reason — one tap retries.
+"""
+
+import json
+import os
+import pathlib
+import sys
+import time
+import traceback
+
+SCRIPTS = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+
+import broll  # noqa: E402,F401  (ensures HF token resolution works early)
+import plan as planner  # noqa: E402
+import renderv  # noqa: E402
+import state  # noqa: E402
+import tg  # noqa: E402
+import transcribe  # noqa: E402
+
+WORK = pathlib.Path(os.environ.get("WORK_DIR", "work"))
+MUSIC = str(SCRIPTS.parent / "assets" / "music.mp3")
+OWNER = int(os.environ.get("TG_CHAT", "0") or 0)
+STALE_RENDER_S = 15 * 60
+
+HELP = (
+    "🎬 *Video editor* — send me a video (any size), I'll come back with an "
+    "edit plan.\n\n"
+    "• Reply to the plan in plain English to change it — as many rounds as "
+    "you like\n"
+    "• ✅ Render it → finished MP4 comes back here\n"
+    "• 🗑 cancel → throw the session away\n\n"
+    "Commands: /new  /status  /cancel  /help"
+)
+
+
+def fmt_t(t: float) -> str:
+    return f"{int(t // 60)}:{int(t % 60):02d}"
+
+
+# ── plan message ─────────────────────────────────────────────────────────────
+def plan_text(sess: dict) -> str:
+    p = sess["plan"]
+    lines = [f"🎬 *{sess['name']}* — {fmt_t(sess['duration'])}", ""]
+    if p.get("summary"):
+        lines.append(f"_{p['summary']}_")
+        lines.append("")
+    removed = sum(c["end"] - c["start"] for c in p["cuts"])
+    lines.append(f"✂️ *Cuts:* {len(p['cuts'])} ({fmt_t(removed)} removed)")
+    for c in p["cuts"][:8]:
+        lines.append(f"   • {fmt_t(c['start'])}–{fmt_t(c['end'])} {c['why']}")
+    if len(p["cuts"]) > 8:
+        lines.append(f"   +{len(p['cuts']) - 8} more")
+    cap = p.get("captions")
+    if cap:
+        lines.append(f"🅰 *Captions:* on ({cap['color']}"
+                     f"{', ALL CAPS' if cap.get('all_caps') else ''})")
+    else:
+        lines.append("🅰 *Captions:* off")
+    if p.get("title"):
+        t = p["title"]
+        lines.append(f"🏷 *Title card:* \"{t['text']}\" @ {fmt_t(t['at'])}")
+    if p.get("broll"):
+        lines.append(f"🎞 *B-roll:* {len(p['broll'])} shots")
+    m = p.get("music") or {}
+    if m.get("track") == "ambient":
+        lines.append(f"🎵 *Music:* ambient {int(m['volume'] * 100)}%")
+    else:
+        lines.append("🎵 *Music:* none")
+    if sess.get("instructions"):
+        lines.append(f"\n💬 {len(sess['instructions'])} change(s) applied")
+    lines.append("\nReply here with any changes — or tap below.")
+    return "\n".join(lines)
+
+
+def plan_markup():
+    return tg.keyboard([
+        [{"text": "✅ Render it", "callback_data": "ed:render"}],
+        [{"text": "🗑 Cancel", "callback_data": "ed:cancel"}],
+    ])
+
+
+def push_plan_message(sess: dict, chat_id: int) -> None:
+    text = plan_text(sess)
+    if sess.get("plan_msg_id"):
+        try:
+            tg.call("editMessageText", {
+                "chat_id": chat_id, "message_id": sess["plan_msg_id"],
+                "text": text, "parse_mode": "Markdown",
+                "reply_markup": plan_markup()})
+            return
+        except tg.TGError as e:
+            if "message is not modified" in str(e):
+                return
+            print(f"WARN editMessageText: {e} — sending fresh")
+            sess.pop("plan_msg_id", None)
+    r = tg.call("sendMessage", {"chat_id": chat_id, "text": text,
+                                "parse_mode": "Markdown",
+                                "reply_markup": plan_markup()})
+    sess["plan_msg_id"] = r["message_id"]
+
+
+# ── handlers ────────────────────────────────────────────────────────────────
+def pick_video(msg: dict):
+    for key in ("video", "video_note", "animation"):
+        if msg.get(key):
+            v = msg[key]
+            return v.get("file_id"), v.get("file_name") or f"{key}.mp4"
+    doc = msg.get("document") or {}
+    mime = doc.get("mime_type", "")
+    if doc and (mime.startswith("video/") or doc.get("file_name", "")
+                .lower().endswith((".mp4", ".mov", ".mkv", ".webm", ".m4v"))):
+        return doc.get("file_id"), doc.get("file_name") or "video.mp4"
+    return None, None
+
+
+def handle_video(msg: dict, chat_id: int) -> None:
+    file_id, name = pick_video(msg)
+    if not file_id:
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": "Send me a video file 📹 "
+                                        "(any length — up to 2 GB)"})
+        return
+    if state.load_session(chat_id) and \
+            state.load_session(chat_id).get("src_msg_id") == msg["message_id"]:
+        return  # already ingested (offset was rewound)
+
+    tg.call("sendChatAction", {"chat_id": chat_id, "action": "record_video"})
+    print(f"ingest: {name}")
+    WORK.mkdir(exist_ok=True)
+    src = WORK / "source" / (name.replace("/", "_")[:80])
+    src.parent.mkdir(parents=True, exist_ok=True)
+    tg.download(file_id, str(src))
+
+    info = renderv.probe(str(src))
+    print(f"probe: {info['w']}x{info['h']} {info['fps']:.0f}fps "
+          f"{info['dur']:.1f}s")
+    tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+    tr = transcribe.transcribe(str(src), str(WORK / "words.json"))
+    print(f"transcribed {len(tr['words'])} words ({tr['language']})")
+
+    tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+    p = planner.build_plan(tr, info["dur"], [])
+
+    sess = {
+        "status": "awaiting",
+        "src_msg_id": msg["message_id"],
+        "file_id": file_id,
+        "name": name,
+        "duration": info["dur"],
+        "info": info,
+        "words": tr["words"],
+        "lines": tr["lines"],
+        "instructions": [],
+        "plan": p,
+        "plan_msg_id": None,
+        "created": time.time(),
+        "updated": time.time(),
+    }
+    state.save_session(chat_id, sess)
+    push_plan_message(sess, chat_id)
+    state.save_session(chat_id, sess)
+    state.push(f"session created: {name}")
+    print(f"plan sent for {name}")
+
+
+def handle_text(msg: dict, chat_id: int) -> None:
+    text = (msg.get("text") or "").strip()
+    if not text:
+        return
+    sess = state.load_session(chat_id)
+
+    if text.startswith(("/help", "/start")):
+        tg.call("sendMessage", {"chat_id": chat_id, "text": HELP,
+                                "parse_mode": "Markdown"})
+        return
+    if text.startswith(("/status",)):
+        if sess:
+            tg.call("sendMessage", {"chat_id": chat_id, "text":
+                                    f"session: {sess['name']} — "
+                                    f"*{sess['status']}* — "
+                                    f"{len(sess.get('instructions', []))} change(s)",
+                                    "parse_mode": "Markdown"})
+        else:
+            tg.call("sendMessage", {"chat_id": chat_id, "text": "no active session"})
+        return
+    if text.startswith(("/cancel", "/new")):
+        if sess:
+            state.drop(state.session_path(chat_id))
+            state.push("session cancelled")
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": "session dropped — send a new video 📹"})
+        return
+
+    if not sess:
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": "Send me a video first 📹"})
+        return
+    if sess["status"] == "rendering":
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": "⏳ still rendering — hold on"})
+        return
+    if sess["status"] in ("done", "cancelled"):
+        state.drop(state.session_path(chat_id))
+        state.push("stale session cleared")
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": "old session closed — send a new video 📹"})
+        return
+
+    # → the edit loop
+    sess.setdefault("instructions", []).append(text)
+    sess["updated"] = time.time()
+    state.save_session(chat_id, sess)
+    state.push("instruction recorded")
+    tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+    p = planner.build_plan({"lines": sess["lines"]}, sess["duration"],
+                           sess["instructions"], prev_plan=sess["plan"])
+    sess["plan"] = p
+    push_plan_message(sess, chat_id)
+    state.save_session(chat_id, sess)
+    state.push("plan updated")
+
+
+def handle_callback(q: dict, chat_id: int) -> None:
+    data = q.get("data", "")
+    qid = q.get("callback_query_id")
+    try:
+        tg.call("answerCallbackQuery", {"callback_query_id": qid})
+    except tg.TGError as e:
+        print(f"WARN answerCallbackQuery: {e}")
+
+    sess = state.load_session(chat_id)
+    if data == "ed:cancel":
+        if sess:
+            state.drop(state.session_path(chat_id))
+            state.push("session cancelled via button")
+        try:
+            tg.call("editMessageReplyMarkup",
+                    {"chat_id": chat_id,
+                     "message_id": (q.get("message") or {}).get("message_id"),
+                     "reply_markup": {"inline_keyboard": []}})
+        except tg.TGError:
+            pass
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": "cancelled — send a new video any time 📹"})
+        return
+
+    if data != "ed:render":
+        return
+    if not sess:
+        tg.call("sendMessage", {"chat_id": chat_id, "text": "no active session"})
+        return
+
+    if sess["status"] == "rendering":
+        if time.time() - sess.get("updated", 0) < STALE_RENDER_S:
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "⏳ already rendering"})
+            return
+        print("stale rendering state — resetting for retry")
+    if sess["status"] == "done":
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": "already rendered — /new for another video"})
+        return
+
+    do_render(sess, chat_id)
+
+
+def do_render(sess: dict, chat_id: int) -> None:
+    sess["status"] = "rendering"
+    sess["updated"] = time.time()
+    state.save_session(chat_id, sess)
+    state.push("render started")
+    try:
+        tg.call("sendChatAction", {"chat_id": chat_id, "action": "record_video"})
+        WORK.mkdir(exist_ok=True)
+        src = WORK / "render_src.mp4"
+        tg.download(sess["file_id"], str(src))
+
+        out = WORK / "edited.mp4"
+        stats = renderv.render(str(src), sess["plan"], sess["words"],
+                               str(out), WORK, music_path=MUSIC)
+
+        cap = (f"✅ {sess['name']} · cut {fmt_t(stats['removed'])} · "
+               f"{stats['size_mb']} MB · {fmt_t(stats['out_dur'])}")
+        tg.call("sendChatAction", {"chat_id": chat_id, "action": "upload_video"})
+        tg.send_video(chat_id, str(out), caption=cap)
+        sess["status"] = "done"
+        sess["stats"] = stats
+        sess["updated"] = time.time()
+        state.save_session(chat_id, sess)
+        state.push("render done")
+        print(f"delivered: {stats}")
+    except Exception as e:  # noqa: BLE001 — back to awaiting, tap retries
+        print(f"RENDER FAILED: {e}\n{traceback.format_exc()}")
+        sess["status"] = "awaiting"
+        sess["updated"] = time.time()
+        sess["last_error"] = str(e)[:300]
+        state.save_session(chat_id, sess)
+        state.push("render failed — awaiting retry")
+        try:
+            push_plan_message(sess, chat_id)
+            tg.call("sendMessage", {"chat_id": chat_id, "text":
+                                    f"⚠️ render failed: {str(e)[:400]}\n\n"
+                                    "Fix the plan above if needed, then tap "
+                                    "✅ Render again."})
+        except tg.TGError as e2:
+            print(f"WARN failure notice: {e2}")
+
+
+# ── main ─────────────────────────────────────────────────────────────────────
+def main() -> int:
+    if not tg.TG_TOKEN:
+        print("TG_TOKEN missing — editor idle (secrets not set yet)")
+        return 0
+    try:
+        state.clone()
+    except Exception as e:  # noqa: BLE001
+        print(f"::error::state repo unreachable: {e}")
+        return 1
+
+    try:
+        updates = tg.call("getUpdates",
+                          {"offset": state.get_offset() or None,
+                           "timeout": 10,
+                           "allowed_updates": ["message", "callback_query"]},
+                          timeout=40)
+    except tg.TGError as e:
+        print(f"::error::getUpdates failed: {e}")
+        return 1
+
+    if not updates:
+        return 0
+    print(f"{len(updates)} update(s)")
+
+    for u in updates:
+        uid = u.get("update_id", 0)
+        try:
+            if "message" in u:
+                m = u["message"]
+                chat_id = m["chat"]["id"]
+                if OWNER and chat_id != OWNER:
+                    pass  # private bot; still refuse foreign chats
+                elif "text" in m:
+                    handle_text(m, chat_id)
+                else:
+                    handle_video(m, chat_id)
+            elif "callback_query" in u:
+                q = u["callback_query"]
+                msg = q.get("message") or {}
+                chat_id = (msg.get("chat") or {}).get("id", 0)
+                if chat_id:
+                    handle_callback(q, chat_id)
+        except Exception as e:  # noqa: BLE001 — never lose the offset loop
+            print(f"::error::update {uid}: {e}\n{traceback.format_exc()}")
+            try:
+                if OWNER:
+                    tg.call("sendMessage", {
+                        "chat_id": OWNER,
+                        "text": f"⚠️ editor error: {str(e)[:300]}"})
+            except Exception:  # noqa: BLE001
+                pass
+        state.set_offset(uid + 1)
+        state.push(f"update {uid} processed")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

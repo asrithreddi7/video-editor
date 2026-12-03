@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# local_api.sh — build (once; cached) and start Telegram's LOCAL Bot API server.
+#
+# Why: the cloud Bot API caps downloads at 20 MB. In local mode there is
+# NO download limit and uploads go up to 2000 MB — that is what lets big
+# videos travel in and out. The server proxies to Telegram from this runner.
+#
+# Required env: TG_API_ID, TG_API_HASH  (from https://my.telegram.org)
+# Optional env: TGAPI_PORT (8081), TGAPI_BIN, TGAPI_STORAGE
+set -euo pipefail
+
+BIN="${TGAPI_BIN:-$HOME/tgapi-bin/telegram-bot-api}"
+PORT="${TGAPI_PORT:-8081}"
+STORAGE="${TGAPI_STORAGE:-$HOME/tgapi-storage}"
+
+if [ ! -x "$BIN" ]; then
+  echo "::group::build telegram-bot-api (first run / cache miss)"
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq gperf zlib1g-dev libssl-dev
+  git clone --recursive --depth 1 https://github.com/tdlib/telegram-bot-api.git /tmp/tgapi
+  cmake -S /tmp/tgapi -B /tmp/tgapi/build -DCMAKE_BUILD_TYPE=Release
+  cmake --build /tmp/tgapi/build -j"$(nproc)" --target telegram-bot-api
+  mkdir -p "$(dirname "$BIN")"
+  cp /tmp/tgapi/build/telegram-bot-api "$BIN"
+  echo "::endgroup::"
+fi
+
+mkdir -p "$STORAGE"
+"$BIN" --api-id="$TG_API_ID" --api-hash="$TG_API_HASH" --local \
+  --storage-dir="$STORAGE" --http-port="$PORT" \
+  > "$HOME/tgapi-server.log" 2>&1 &
+
+for _ in $(seq 1 30); do
+  code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$PORT/" || true)
+  if [ -n "$code" ] && [ "$code" != "000" ]; then
+    echo "local Bot API server ready on :$PORT (unlimited file downloads)"
+    exit 0
+  fi
+  sleep 1
+done
+
+echo "::error::local Bot API server did not come up"
+tail -20 "$HOME/tgapi-server.log" || true
+exit 1

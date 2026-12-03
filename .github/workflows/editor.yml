@@ -1,0 +1,85 @@
+# editor — the AI video editor driven from Telegram ($0, forever)
+#
+# Public repo = UNLIMITED free Actions minutes (this is why the engine is
+# public). Your videos, transcripts and plans live ONLY in the private
+# state repo — this repo holds code + this workflow, nothing personal.
+#
+# Cadence: every 5 minutes (plus manual dispatch). Each run:
+#   start local Bot API (no 20MB cap) → getUpdates → editor.py handles
+#   ingest / plan / instruction / render for whatever you sent.
+
+name: editor
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# one poll cycle at a time — Telegram offsets must never race
+concurrency:
+  group: editor
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TG_TOKEN: ${{ secrets.TG_TOKEN }}
+      TG_API_ID: ${{ secrets.TG_API_ID }}
+      TG_API_HASH: ${{ secrets.TG_API_HASH }}
+      TG_CHAT: ${{ secrets.TG_CHAT }}
+      STATE_TOKEN: ${{ secrets.STATE_TOKEN }}
+      STATE_REPO: asrithreddi7/video-editor-state
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      TG_BASE: http://127.0.0.1:8081
+      WHISPER_MODEL: small
+      HF_HOME: /home/runner/.cache/huggingface
+    steps:
+      - name: Configured?
+        id: chk
+        run: |
+          if [ -z "$TG_TOKEN" ] || [ -z "$TG_API_ID" ] || [ -z "$TG_API_HASH" ] || [ -z "$STATE_TOKEN" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::editor idle — Telegram secrets not set yet (normal during setup)"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.chk.outputs.ready == 'true'
+
+      - uses: actions/setup-python@v5
+        if: steps.chk.outputs.ready == 'true'
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install transcription deps
+        if: steps.chk.outputs.ready == 'true'
+        run: pip install -q -r requirements.txt
+
+      - name: Cache Whisper model (~480 MB)
+        if: steps.chk.outputs.ready == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-${{ env.WHISPER_MODEL }}-v1
+
+      - name: Cache local Bot API binary (built once)
+        if: steps.chk.outputs.ready == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/tgapi-bin
+          key: tgapi-tdlib-v1
+
+      - name: Start local Bot API server (unlimited file sizes)
+        if: steps.chk.outputs.ready == 'true'
+        run: bash scripts/local_api.sh
+
+      - name: Poll & process
+        if: steps.chk.outputs.ready == 'true'
+        run: python scripts/editor.py
