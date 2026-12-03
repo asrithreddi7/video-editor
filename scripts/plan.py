@@ -29,6 +29,10 @@ API = "https://text.pollinations.ai/openai"
 # without it everything still works on pollinations.
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+# Groq free vision model — when frames are attached the plan is made by a
+# model that can actually SEE the footage (same free key, same rate limits).
+GROQ_VISION_MODEL = os.environ.get("GROQ_VISION_MODEL",
+                                   "meta-llama/llama-4-scout-17b-16e-instruct")
 
 SYSTEM = """You are a professional short-form video editor working from a transcript.
 You produce an EDIT PLAN as ONE minified JSON object, nothing else.
@@ -40,20 +44,37 @@ Schema (all times are SOURCE seconds, floats):
  "broll":[{"at":0.0,"dur":4.0,"prompt":"photoreal vertical b-roll shot"}],
  "music":{"track":"ambient" or "none","volume":0.15}}
 
-EDITING RULES:
-- cuts: remove ONLY dead air >0.7s, stumbles, false starts ("I, I, I went"),
-  throat-clearing, and obvious repetition. NEVER cut story content. Cuts must
+EDITING RULES (talking-head craft — these override your instincts):
+- Silence: remove dead air longer than 0.7s; leave short natural pauses
+  (0.3-0.6s) alone — an edit with every breath removed sounds robotic.
+- Retakes: the same sentence (or its opening) said twice keeps ONLY the last
+  complete take; cut every earlier attempt, including half-finished words.
+- False starts: a phrase that stops mid-thought and restarts ("so the main,
+  the key thing is") — remove the abandoned part.
+- Redo cues: "let me say that again", "cut that", "one more time", "wait",
+  "sorry" — remove the cue AND the take it refers to.
+- Edge fillers: "okay, recording", "is this on", trailing "and, um, yeah" —
+  remove. Fillers INSIDE sentences: only clusters or long ones; a single "um"
+  sounds natural, don't over-cut.
+- NEVER reorder or rewrite content, and NEVER cut story content. Cuts must
   not overlap, must be inside [0, duration], each 0.3-45s, max 14 total. The
   remaining material must still flow as one continuous piece.
 - captions: default ON for speech videos: {"enabled":true,"all_caps":false,
   "color":"#FFD54A"}. Use null only if the user asked for none.
 - title: a punchy <=30-char title card at a natural opening beat (usually
   at:0-3s, dur 2.0-3.5s), or null if the user asked for none.
-- b-roll: 0-6 shots placed where the visuals add something (description-heavy
-  passages, lists, places, objects) — each 3-6s, prompt = a photorealistic
-  shot that illustrates THAT part of the speech, vertical-friendly composition,
-  named light source, no text, no people's faces close-up. Do not cover the
-  hook or emotional peaks. Leave broll empty [] if the video is fast/talking.
+- b-roll: decoration is forbidden — add a shot ONLY where it communicates
+  (a list, a number, a place, an object, a process, a before/after). Light
+  cadence: about one shot per 30-60s of speech; leave personal/emotional
+  lines on plain footage — plenty of the video stays plain. Each shot 3-6s,
+  prompt = a photorealistic shot illustrating THAT part of the speech,
+  vertical-friendly composition, named light source, no text, no close-up
+  faces. Do not cover the hook or emotional peaks. [] if the video is fast.
+- FRAMES: you may receive evenly spaced stills from the video. Use them to
+  (a) place b-roll where the picture is static or repetitive, (b) ground each
+  b-roll prompt in the real location/lighting you see, (c) avoid shots that
+  clash with what's on screen, (d) fit the title to the opening shot. All
+  timestamps still come from the transcript — never invent times from frames.
 - music: ambient at 0.10-0.20 volume unless the user says otherwise.
 - ALWAYS honor every explicit user instruction over these defaults.
 - The "why" fields and "summary" are shown to the user — write plain English.
@@ -64,11 +85,15 @@ def _fmt_t(t: float) -> str:
     return f"{int(t // 60)}:{int(t % 60):02d}"
 
 
-def _chat(messages, temperature=0.4) -> str:
-    """One chat completion: Groq free tier if a key exists, else pollinations."""
+def _chat(messages, temperature=0.4, model: str = None) -> str:
+    """One chat completion: Groq free tier if a key exists, else pollinations.
+
+    `model` overrides the Groq model (used for vision requests with frames);
+    pollinations is text-only, so a vision override is ignored there.
+    """
     key = os.environ.get("GROQ_API_KEY", "")
     if key:
-        body = json.dumps({"model": GROQ_MODEL, "messages": messages,
+        body = json.dumps({"model": model or GROQ_MODEL, "messages": messages,
                            "temperature": temperature}).encode()
         req = urllib.request.Request(
             GROQ_URL, data=body,
@@ -85,7 +110,8 @@ def _chat(messages, temperature=0.4) -> str:
 
 
 def build_plan(transcript: dict, duration: float, instructions: list,
-               prev_plan: dict = None) -> dict:
+               prev_plan: dict = None, frames: list = None) -> dict:
+    """frames = base64 JPEG stills from the video (vision model sees them)."""
     lines = transcript.get("lines", [])
     body, used = [], 0
     for ln in lines:
@@ -110,10 +136,21 @@ def build_plan(transcript: dict, duration: float, instructions: list,
         user.append("Your previous plan (revise it, don't start over): "
                     + json.dumps(prev_plan, ensure_ascii=False))
 
-    raw = _chat([
-        {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": "\n\n".join(user)},
-    ], temperature=0.4)
+    text = "\n\n".join(user)
+    sysmsg = {"role": "system", "content": SYSTEM}
+    can_see = bool(frames) and bool(os.environ.get("GROQ_API_KEY", ""))
+    if can_see:
+        content = [{"type": "text", "text": text}]
+        content += [{"type": "image_url",
+                     "image_url": {"url": "data:image/jpeg;base64," + b}}
+                    for b in frames[:8]]
+        try:
+            raw = _chat([sysmsg, {"role": "user", "content": content}],
+                        0.4, model=GROQ_VISION_MODEL)
+            return validate(_parse_json(raw), duration)
+        except Exception as e:  # noqa: BLE001 — never lose the plan to vision
+            print(f"vision plan failed ({str(e)[:200]}) — transcript-only")
+    raw = _chat([sysmsg, {"role": "user", "content": text}], temperature=0.4)
     return validate(_parse_json(raw), duration)
 
 
@@ -164,6 +201,17 @@ def validate(plan: dict, duration: float) -> dict:
             merged[-1]["why"] = (merged[-1]["why"] + " + " + c["why"]).strip(" +")
         else:
             merged.append(dict(c))
+    # Breath pad (skill's `--pause 0.3`): a long silence cut keeps ~0.3s at
+    # each speech-adjacent edge, so the edit never slams two words together.
+    # Only silence-type cuts — explicitly requested cuts keep their exact span.
+    for c in merged:
+        if c["end"] - c["start"] < 1.0 or not re.search(
+                r"dead|silence|silent|pause|gap|breath", c["why"], re.I):
+            continue
+        s = c["start"] + 0.3 if c["start"] > 0.05 else c["start"]
+        e = c["end"] - 0.3 if c["end"] < duration - 0.05 else c["end"]
+        if e - s >= 0.3:
+            c["start"], c["end"] = round(s, 2), round(e, 2)
     out["cuts"] = merged[:14]
 
     cap = plan.get("captions")

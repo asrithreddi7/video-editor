@@ -100,7 +100,9 @@ def render(source: str, plan: dict, words: list, out_path: str,
            workdir: pathlib.Path, music_path: str = None) -> dict:
     info = probe(source)
     dur = info["dur"]
-    cuts = timeline.normalize(dur, plan.get("cuts") or [])
+    # skill rule #1: never slice through a spoken word
+    cuts = timeline.snap_to_words(plan.get("cuts") or [], words)
+    cuts = timeline.normalize(dur, cuts)
     segs = timeline.kept_segments(dur, cuts)
     if not segs:                                   # pathological: everything cut
         segs = [(0.0, dur)]

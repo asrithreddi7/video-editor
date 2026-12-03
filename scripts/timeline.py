@@ -23,6 +23,27 @@ def normalize(duration: float, cuts: list) -> list:
     return out
 
 
+def snap_to_words(cuts: list, words: list) -> list:
+    """Never cut through a word (the skill's cardinal rule).
+
+    If a cut boundary lands INSIDE a spoken word, move it to the word's edge
+    that KEEPS the word whole; drop cuts left under 0.3s by the move.
+    """
+    if not words:
+        return cuts
+    out = []
+    for c in cuts:
+        s, e = c["start"], c["end"]
+        for w in words:                      # cuts <= 14, so this is nothing
+            if w["s"] < s < w["e"]:
+                s = w["e"]                   # word was half-cut: keep it
+            if w["s"] < e < w["e"]:
+                e = w["s"]
+        if e - s >= 0.3:
+            out.append({**c, "start": round(s, 2), "end": round(e, 2)})
+    return out
+
+
 def kept_segments(duration: float, cuts: list) -> list:
     """Source ranges that SURVIVE, as [(start, end), ...]."""
     segs, pos = [], 0.0

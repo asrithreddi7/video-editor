@@ -13,9 +13,11 @@ Flow (all state in the PRIVATE repo, videos never stored anywhere):
 Failed renders go back to awaiting with the reason — one tap retries.
 """
 
+import base64
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import time
 import traceback
@@ -48,6 +50,31 @@ HELP = (
 
 def fmt_t(t: float) -> str:
     return f"{int(t // 60)}:{int(t % 60):02d}"
+
+
+def extract_frames(src: pathlib.Path, dur: float, n: int = 8) -> list:
+    """Evenly spaced stills as base64 JPEGs — the planner's 'eyes'.
+
+    Downscaled to 384px wide (cheap for a vision model). Never fatal: if
+    ffmpeg or the frames fail, the plan just runs transcript-only.
+    """
+    try:
+        outdir = WORK / "frames"
+        if outdir.exists():
+            for old in outdir.glob("*.jpg"):
+                old.unlink()
+        outdir.mkdir(parents=True, exist_ok=True)
+        fps = max(0.01, n / max(dur, 1.0))
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(src),
+             "-vf", f"fps={fps:.6f},scale=384:-2",
+             "-frames:v", str(n), "-q:v", "5", str(outdir / "f%02d.jpg")],
+            capture_output=True, text=True, check=True)
+        return [base64.b64encode(f.read_bytes()).decode()
+                for f in sorted(outdir.glob("*.jpg"))][:n]
+    except Exception as e:  # noqa: BLE001
+        print(f"WARN frame extraction failed: {str(e)[:200]}")
+        return []
 
 
 # ── plan message ─────────────────────────────────────────────────────────────
@@ -152,7 +179,9 @@ def handle_video(msg: dict, chat_id: int) -> None:
     print(f"transcribed {len(tr['words'])} words ({tr['language']})")
 
     tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
-    p = planner.build_plan(tr, info["dur"], [])
+    frames = extract_frames(src, info["dur"])
+    print(f"{len(frames)} stills for the vision planner")
+    p = planner.build_plan(tr, info["dur"], [], frames=frames)
 
     sess = {
         "status": "awaiting",
@@ -164,6 +193,7 @@ def handle_video(msg: dict, chat_id: int) -> None:
         "words": tr["words"],
         "lines": tr["lines"],
         "instructions": [],
+        "frames": frames,
         "plan": p,
         "plan_msg_id": None,
         "created": time.time(),
@@ -226,7 +256,8 @@ def handle_text(msg: dict, chat_id: int) -> None:
     state.push("instruction recorded")
     tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
     p = planner.build_plan({"lines": sess["lines"]}, sess["duration"],
-                           sess["instructions"], prev_plan=sess["plan"])
+                           sess["instructions"], prev_plan=sess["plan"],
+                           frames=sess.get("frames"))
     sess["plan"] = p
     push_plan_message(sess, chat_id)
     state.save_session(chat_id, sess)

@@ -27,6 +27,7 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
 | **Local Bot API server** | Telegram's own server, built once and cached on the runner — removes the cloud 20 MB cap (2 GB in, 2 GB out) | $0 |
 | **Whisper** (`faster-whisper`, small/int8) | local CPU transcription with word timings | $0 |
 | **Planner LLM** | Groq free tier (`GROQ_API_KEY`, optional) or pollinations `gpt-oss-20b` | $0 |
+| **Vision** | 8 keyframes fed to Groq `llama-4-scout` vision (free, same key) so the plan is made by a model that *sees* the footage; transcript-only fallback | $0 |
 | **B-roll images** | your own HF imagegen Space (ZeroGPU) — graceful skip if quota is out | $0 |
 | **Render** | one ffmpeg graph: cuts → B-roll overlays → burned captions/title → ducked music | $0 |
 
@@ -59,9 +60,11 @@ Until the three Telegram secrets exist the workflow idles politely
 ```
 .editor.yml        cron */5 + manual dispatch, caches pip/model/bot-server
 scripts/editor.py  orchestrator: updates → ingest / plan / instructions / render
-scripts/plan.py    transcript + instructions → validated JSON edit plan
+scripts/plan.py    transcript + frames + instructions → validated JSON edit plan
 scripts/renderv.py cuts + Ken-Burns B-roll + ASS captions + music → one ffmpeg graph
 scripts/tg.py      thin Bot API client (cloud or local server)
 scripts/state.py   private-repo sessions (clone/push, conflict-retried)
 scripts/local_api.sh  builds tdlib/telegram-bot-api once (cached)
+docs/editing-guide.md  the editing doctrine the planner follows (from the
+                       ai-video-editor skill: cut craft, B-roll taste, captions)
 ```
