@@ -92,3 +92,11 @@ jobs:
       - name: Poll & process
         if: steps.chk.outputs.ready == 'true'
         run: python scripts/editor.py
+
+      # any failure anywhere (build, deps, render crash) pings the chat
+      # with a direct link — you're never left wondering
+      - name: Failure alert to chat
+        if: failure() && steps.chk.outputs.ready == 'true'
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: 'python scripts/tgnotify.py "❌ GitHub run failed — details: $RUN_URL" || true'

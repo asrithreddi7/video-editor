@@ -166,7 +166,13 @@ def handle_video(msg: dict, chat_id: int) -> None:
         return  # already ingested (offset was rewound)
 
     tg.call("sendChatAction", {"chat_id": chat_id, "action": "record_video"})
-    print(f"ingest: {name}")
+    size_mb = ((msg.get("video") or msg.get("document") or {})
+               .get("file_size") or 0) / 1_048_576
+    if size_mb > 5:
+        tg.call("sendMessage", {
+            "chat_id": chat_id,
+            "text": f"📥 {name} · {size_mb:.0f} MB — downloading…"})
+    print(f"ingest: {name} ({size_mb:.0f} MB)")
     WORK.mkdir(exist_ok=True)
     src = WORK / "source" / (name.replace("/", "_")[:80])
     src.parent.mkdir(parents=True, exist_ok=True)
@@ -176,12 +182,20 @@ def handle_video(msg: dict, chat_id: int) -> None:
     print(f"probe: {info['w']}x{info['h']} {info['fps']:.0f}fps "
           f"{info['dur']:.1f}s")
     tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+    tg.call("sendMessage", {
+        "chat_id": chat_id,
+        "text": f"🎤 transcribing · {fmt_t(info['dur'])} of speech "
+                "(Whisper large-v3-turbo)…"})
     tr = transcribe.transcribe(str(src), str(WORK / "words.json"))
     print(f"transcribed {len(tr['words'])} words ({tr['language']})")
 
     tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
     frames = extract_frames(src, info["dur"])
     print(f"{len(frames)} stills for the vision planner")
+    tg.call("sendMessage", {
+        "chat_id": chat_id,
+        "text": "🧠 planning the edit — cuts, captions, B-roll "
+                "(this takes a minute)…"})
 
     # optional extras, each never fatal: real sourced quotes (Wikiquote et al)
     # and TRUE VIDEO vision (Gemini Files API — the model watches the video)
@@ -335,15 +349,32 @@ def do_render(sess: dict, chat_id: int) -> None:
     try:
         tg.call("sendChatAction", {"chat_id": chat_id, "action": "record_video"})
         WORK.mkdir(exist_ok=True)
-        src = WORK / "render_src.mp4"
-        tg.download(sess["file_id"], str(src))
+        # reuse the video downloaded at ingest if this render is same-run
+        src = WORK / "source" / sess["name"].replace("/", "_")[:80]
+        if not (src.exists() and src.stat().st_size > 0):
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "📥 downloading the video…"})
+            src = WORK / "render_src.mp4"
+            tg.download(sess["file_id"], str(src))
+
+        def _phase(text: str) -> None:
+            tg.call("sendMessage", {"chat_id": chat_id, "text": text})
+
+        def _prog(pct: int, elapsed: float, eta: float) -> None:
+            tg.call("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"🎞 rendering {pct}% · {fmt_t(elapsed)} elapsed"
+                        f" · ~{fmt_t(eta)} left"})
 
         out = WORK / "edited.mp4"
         stats = renderv.render(str(src), sess["plan"], sess["words"],
-                               str(out), WORK, music_path=MUSIC)
+                               str(out), WORK, music_path=MUSIC,
+                               on_progress=_prog, notify=_phase)
 
         cap = (f"✅ {sess['name']} · cut {fmt_t(stats['removed'])} · "
                f"{stats['size_mb']} MB · {fmt_t(stats['out_dur'])}")
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": "⬆️ finished — uploading…"})
         tg.call("sendChatAction", {"chat_id": chat_id, "action": "upload_video"})
         tg.send_video(chat_id, str(out), caption=cap)
         sess["status"] = "done"

@@ -19,6 +19,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 
 import timeline
 from captions import build_ass, words_to_output
@@ -33,6 +34,54 @@ def _run(cmd, **kw):
             f"ffmpeg failed ({cmd[0]} rc={p.returncode}): "
             f"{(p.stderr or p.stdout)[-1500:]}")
     return p
+
+
+def _read_out_seconds(progress_file: pathlib.Path) -> float:
+    """ffmpeg -progress key/values -> encoded seconds so far (0 if unknown)."""
+    try:
+        us = None
+        for line in progress_file.read_text().splitlines():
+            if line.startswith("out_time_us="):
+                us = int(line.split("=", 1)[1])
+                break
+            if line.startswith("out_time=") and us is None:  # HH:MM:SS.uu
+                parts = line.split("=", 1)[1].split(":")
+                if len(parts) == 3:
+                    us = (float(parts[0]) * 3600 + float(parts[1]) * 60 +
+                          float(parts[2])) * 1e6
+        return (us or 0) / 1e6 if us and us >= 0 else 0.0
+    except Exception:  # noqa: BLE001 — progress is advisory only
+        return 0.0
+
+
+def _run_progress(cmd, progress_file: pathlib.Path, err_file: pathlib.Path,
+                  total: float, on_progress=None) -> None:
+    """Run the encode while streaming % / ETA to on_progress(pct, elapsed, eta).
+
+    Throttled: at most one call per 10% and per 15 seconds — enough to feel
+    live, never a flood.
+    """
+    t0 = time.time()
+    last_pct, last_send, sent_any = 0, 0.0, False
+    with open(err_file, "w") as ef:
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=ef)
+        while p.poll() is None:
+            done = _read_out_seconds(progress_file)
+            pct = min(99.0, (done / total * 100) if total > 0 else 0.0)
+            now = time.time()
+            if on_progress and pct - last_pct >= 10 and \
+                    now - last_send >= 15 and pct >= 5 and now - t0 >= 5:
+                el = now - t0
+                eta = (el / pct) * (100 - pct) if pct >= 2 else 0
+                try:
+                    on_progress(int(pct), el, eta)
+                except Exception:  # noqa: BLE001 — never kill the render
+                    pass
+                last_pct, last_send, sent_any = pct, now, True
+            time.sleep(1)
+    if p.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg failed (rc={p.returncode}): {err_file.read_text()[-1500:]}")
 
 
 def probe(path: str) -> dict:
@@ -177,7 +226,10 @@ def build_broll_clips(items, images, info, workdir: pathlib.Path) -> dict:
 
 
 def render(source: str, plan: dict, words: list, out_path: str,
-           workdir: pathlib.Path, music_path: str = None) -> dict:
+           workdir: pathlib.Path, music_path: str = None,
+           on_progress=None, notify=None) -> dict:
+    """on_progress(pct, elapsed, eta) — encode progress (throttled).
+    notify(text) — phase-change messages (B-roll fetching etc)."""
     info = probe(source)
     dur = info["dur"]
     # skill rule #1: never slice through a spoken word
@@ -191,8 +243,11 @@ def render(source: str, plan: dict, words: list, out_path: str,
     out_dur = sum(e - s for s, e in segs)
     workdir.mkdir(parents=True, exist_ok=True)
 
-    # ── B-roll: stock video → stock photo → AI still, per item ─────────────
+    # ── B-roll: stock video → stock photo → real footage only ─────────────
     broll_items = plan.get("broll") or []
+    if broll_items and notify:
+        notify(f"📼 fetching real stock footage for "
+               f"{len(broll_items)} shot(s)…")
     clips = gather_broll(broll_items, workdir, info)
 
     # ── captions + title (output timeline) ──────────────────────────────────
@@ -284,7 +339,14 @@ def render(source: str, plan: dict, words: list, out_path: str,
           f"({len(cuts)} cuts, {len(clips)} b-roll, "
           f"{'captions' if ass_path else 'no captions'}, "
           f"{'music' if music_idx is not None else 'no music'})")
-    _run(cmd)
+    if on_progress:
+        prog = workdir / "ffmpeg_progress.txt"
+        errf = workdir / "ffmpeg_stderr.log"
+        at = cmd.index(out_path)
+        cmd = cmd[:at] + ["-progress", str(prog), "-nostats"] + cmd[at:]
+        _run_progress(cmd, prog, errf, out_dur, on_progress)
+    else:
+        _run(cmd)
     size_mb = os.path.getsize(out_path) / 1_048_576
     return {"source_dur": round(dur, 2), "out_dur": round(out_dur, 2),
             "removed": round(dur - out_dur, 2), "cuts": len(cuts),

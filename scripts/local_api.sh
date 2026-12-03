@@ -15,11 +15,27 @@ STORAGE="${TGAPI_STORAGE:-$HOME/tgapi-storage}"
 
 if [ ! -x "$BIN" ]; then
   echo "::group::build telegram-bot-api (first run / cache miss)"
+  NPY="$(command -v python3 || echo python)"
+  "$NPY" scripts/tgnotify.py \
+    "⚙️ First-time build of the 2 GB file server — you'll get % updates here (~10-25 min)."
   sudo apt-get update -qq
   sudo apt-get install -y -qq gperf zlib1g-dev libssl-dev
   git clone --recursive --depth 1 https://github.com/tdlib/telegram-bot-api.git /tmp/tgapi
   cmake -S /tmp/tgapi -B /tmp/tgapi/build -DCMAKE_BUILD_TYPE=Release
-  cmake --build /tmp/tgapi/build -j"$(nproc)" --target telegram-bot-api
+  # stream cmake's [ NN%] lines to Telegram (every 10% + ETA) while logging
+  set +e
+  cmake --build /tmp/tgapi/build -j"$(nproc)" --target telegram-bot-api 2>&1 \
+    | tee /tmp/tgapi-build.log \
+    | "$NPY" scripts/tgnotify.py --cmake-progress
+  BUILD_RC=${PIPESTATUS[0]}
+  set -e
+  if [ "$BUILD_RC" -ne 0 ]; then
+    echo "::error::telegram-bot-api build failed (rc=$BUILD_RC)"
+    "$NPY" scripts/tgnotify.py \
+      "❌ Server build FAILED (rc=$BUILD_RC). Last output:
+$(tail -c 900 /tmp/tgapi-build.log)"
+    exit "$BUILD_RC"
+  fi
   mkdir -p "$(dirname "$BIN")"
   cp /tmp/tgapi/build/telegram-bot-api "$BIN"
   echo "::endgroup::"
@@ -47,4 +63,7 @@ done
 echo "::error::local Bot API server did not come up"
 echo "--- server process alive: $(kill -0 "$SERVER_PID" 2>/dev/null && echo yes || echo NO) ---"
 cat "$HOME/tgapi-server.log" || true
+python3 scripts/tgnotify.py \
+  "❌ Local file server failed to start (bad credentials or port).
+$(tail -c 900 "$HOME/tgapi-server.log" 2>/dev/null)"
 exit 1
