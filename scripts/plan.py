@@ -67,8 +67,10 @@ CF_TEXT_MODELS = [m for m in re.split(r"[,\s]+", os.environ.get(
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast,"
     "@cf/openai/gpt-oss-120b,"
     "@cf/meta/llama-3.1-8b-instruct")) if m]
+# Verified working vision model on Workers AI (no license click needed —
+# llama-3.2-vision requires accepting Meta's license, this doesn't).
 CF_VISION_MODEL = os.environ.get("CF_VISION_MODEL",
-                                 "@cf/meta/llama-3.2-11b-vision-instruct")
+                                 "@cf/mistralai/mistral-small-3.1-24b-instruct")
 GH_MODELS_TOKEN = os.environ.get("GH_MODELS_TOKEN",
                                  os.environ.get("GITHUB_TOKEN", ""))
 GH_MODELS_MODEL = os.environ.get("GH_MODELS_MODEL", "openai/gpt-4o-mini")
