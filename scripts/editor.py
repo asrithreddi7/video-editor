@@ -222,7 +222,7 @@ def handle_video(msg: dict, chat_id: int) -> None:
     quotes, video_uri = [], None
     try:
         import media
-        kws = media.keywords(" ".join(l["text"] for l in tr["lines"])[:6000])
+        kws = media.keywords(" ".join(l["text"] for l in tr["lines"])[:6000], 8)
         quotes = media.find_statements(kws)
         print(f"{len(quotes)} statements found for '{kws}'")
     except Exception as e:  # noqa: BLE001

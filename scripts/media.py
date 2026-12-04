@@ -874,9 +874,10 @@ def _wikipedia_statements(query: str, limit: int) -> list:
 def find_statements(query: str, limit: int = 6) -> list:
     """Quote statements: Wikiquote first, Wikipedia fills the gaps.
 
-    TOPICALITY GATE: a quote must share at least one keyword with the
-    transcript keywords — this is how unrelated quotes from a random show
-    (a dark-web video quoting a TV sitcom) stop reaching the card."""
+    STRICT TOPICALITY GATE (user decision: only quotes 100% on-context):
+    a quote must share at least TWO keywords with the transcript keywords.
+    One shared word ("dark" in anything) is not enough — this is how
+    unrelated quotes from a random show stop reaching the card."""
     limit = max(1, min(int(limit), 20))
     out, seen = [], set()
 
@@ -885,8 +886,10 @@ def find_statements(query: str, limit: int = 6) -> list:
             key = it["text"].strip().lower()
             if not key or key in seen:
                 continue
-            if relevance(query, it.get("text"), it.get("source")) == 0:
-                print(f"media: off-topic quote skipped: {key[:60]!r}")
+            hits = relevance(query, it.get("text"), it.get("source"))
+            if hits < 2:
+                print(f"media: off-topic quote skipped ({hits} kw): "
+                      f"{key[:60]!r}")
                 continue
             seen.add(key)
             out.append(it)
@@ -987,39 +990,106 @@ def _crop_central(png: str, workdir: pathlib.Path) -> str | None:
     return str(out) if out.exists() and out.stat().st_size > 5000 else None
 
 
+def highlight_rect(png: str):
+    """Locate Chrome's text-fragment band (pale purple ~233,210,253) in a
+    screenshot. Returns (x, y, w, h) as FRACTIONS of the image, or None —
+    the renderer sweeps the yellow marker across exactly this rect."""
+    try:
+        from PIL import Image
+        im = Image.open(png).convert("RGB")
+    except Exception:  # noqa: BLE001
+        return None
+    w, h = im.size
+    px = im.load()
+    step = max(1, min(w, h) // 500)
+    xs, ys = [], []
+    for y in range(0, h, step):
+        for x in range(0, w, step):
+            r, g, b = px[x, y]
+            # lavender band; rejects white (b-g=0), links (r<g), black text
+            if r > 200 and b > 232 and (b - g) > 20 and (r - g) > 8:
+                xs.append(x)
+                ys.append(y)
+    if len(xs) < 10:
+        return None
+    x0, x1 = min(xs) / w, (max(xs) + step) / w
+    y0, y1 = min(ys) / h, (max(ys) + step) / h
+    if (x1 - x0) < 0.04 or (y1 - y0) < 0.006:
+        return None
+    if (x1 - x0) * (y1 - y0) > 0.6:      # whole-page tint = false positive
+        return None
+    return (round(x0, 4), round(y0, 4),
+            round(min(x1 - x0, 1 - x0), 4), round(min(y1 - y0, 1 - y0), 4))
+
+
+def _crop_around(png: str, rect, workdir: pathlib.Path):
+    """Crop a readable window centred on the highlight band (a real zoom onto
+    the quote). Returns (path, rect_in_crop_fractions)."""
+    try:
+        from PIL import Image
+        im = Image.open(png).convert("RGB")
+    except Exception:  # noqa: BLE001
+        return png, rect
+    W, H = im.size
+    x0, y0, rw, rh = rect
+    cx, cy = x0 + rw / 2, y0 + rh / 2
+    cw = min(1.0, max(0.52, rw * 2.6))
+    ch = min(1.0, max(0.30, rh * 5.0))
+    if cw * W < 700:
+        cw = min(1.0, 700 / W)
+    if ch * H < 340:
+        ch = min(1.0, 340 / H)
+    left = min(max(0.0, cx - cw / 2), 1.0 - cw)
+    top = min(max(0.0, cy - ch / 2), 1.0 - ch)
+    box = (int(left * W), int(top * H), int((left + cw) * W),
+           int((top + ch) * H))
+    out = workdir / ("zoom_" + pathlib.Path(png).name)
+    try:
+        im.crop(box).save(out)
+    except Exception:  # noqa: BLE001
+        return png, rect
+    new_rect = ((x0 - left) / cw, (y0 - top) / ch, rw / cw, rh / ch)
+    new_rect = tuple(max(0.0, min(1.0, v)) for v in new_rect)
+    if new_rect[2] * new_rect[3] <= 0:
+        return png, rect
+    return str(out), new_rect
+
+
 def screenshot_quote(url: str, text: str, workdir: pathlib.Path,
                      w: int, h: int):
     """Screenshot of the real page with the QUOTE ZOOMED when detectable.
 
     Chrome Text Fragments (`#:~:text=...`) scroll to and highlight the exact
-    phrase. We screenshot twice — fragment vs plain — and compare bytes:
-      * differ  -> the quote was found: crop the zoomed band (highlighted)
-      * identical -> no match: caller falls back to full page + text card
-    Returns {"path", "zoomed"} or None.
+    phrase in pale purple. We screenshot the fragment URL and look for that
+    band:
+      * found    -> crop to it, return the rect (fractions) for the
+                     yellow highlighter sweep
+      * not found -> full-page fallback, no rect
+    Returns {"path", "zoomed", "rect"} or None.
     """
     frag = re.sub(r"\s+", " ", str(text or "")).strip().strip("\"'”“")
     if not frag or not _allowed_page(url):
         return None
-    frag = frag[:90]
+    # text fragments must end on a whole word to match
+    frag = frag[:120]
+    if len(frag) >= 120:
+        frag = frag.rsplit(" ", 1)[0]
     hl_url = url + "#:~:text=" + urllib.parse.quote(frag)
     hl = screenshot_page(hl_url, workdir / "frag", w, h)
+    if not hl:
+        plain = screenshot_page(url, workdir / "plain", w, h)
+        return {"path": plain, "zoomed": False, "rect": None} if plain else None
+    rect = highlight_rect(hl)
+    if rect:
+        path, rect = _crop_around(hl, rect, workdir)
+        print(f"media: quote located — zoomed, highlight rect "
+              f"{tuple(round(v, 3) for v in rect)}")
+        return {"path": path, "zoomed": True, "rect": rect}
     plain = screenshot_page(url, workdir / "plain", w, h)
-    if not hl and not plain:
-        return None
-    if hl and plain:
-        try:
-            same = (pathlib.Path(hl).read_bytes() ==
-                    pathlib.Path(plain).read_bytes())
-        except OSError:
-            same = True
-        if same:
-            print(f"media: quote not located on page — full-page fallback")
-            return {"path": plain, "zoomed": False}
-        crop = _crop_central(hl, workdir)
-        print(f"media: quote located — zoomed crop "
-              f"({pathlib.Path(crop or hl).name})")
-        return {"path": crop or hl, "zoomed": True}
-    return {"path": hl or plain, "zoomed": False}
+    if plain:
+        print("media: quote band not visible — full-page fallback")
+        return {"path": plain, "zoomed": False, "rect": None}
+    return {"path": hl, "zoomed": False, "rect": None}
 
 
 # --------------------------------------------------------------------------

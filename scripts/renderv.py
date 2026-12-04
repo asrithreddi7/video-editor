@@ -157,6 +157,42 @@ def stock_query(prompt: str) -> str:
     return " ".join(words[:6]) or str(prompt)[:60]
 
 
+def build_quote_clip(png: str, rect, d: float, info: dict,
+                     out: pathlib.Path, delay: float = 0.7,
+                     sweep: float = 1.6) -> None:
+    """Quote-screenshot statement canvas: the page fills the frame and a
+    YELLOW HIGHLIGHTER wipes left→right across the real quote (stepped
+    drawbox slices, ~90 ms per slice — reads as a slow marker sweep), then
+    stays lit. rect = (x, y, w, h) fractions of the screenshot image."""
+    from PIL import Image
+    tw, th, fps = info["w"], info["h"], info["fps"]
+    iw, ih = Image.open(png).size
+    s = max(tw / iw, th / ih)                       # cover-fit scale
+    ox, oy = (iw * s - tw) / 2, (ih * s - th) / 2   # center crop offsets
+    X = max(0.0, min(rect[0] * iw * s - ox, tw - 6))
+    Y = max(0.0, min(rect[1] * ih * s - oy, th - 6))
+    W = max(8.0, min(rect[2] * iw * s, tw - X))
+    H = max(8.0, min(rect[3] * ih * s, th - Y))
+    N = 16
+    step = sweep / N
+    sw = W / N
+    boxes = []
+    for i in range(N):
+        x = X + i * sw
+        w = sw + (1 if i == N - 1 else 0)
+        t0 = delay + i * step
+        boxes.append(f"drawbox=x={x:.1f}:y={Y:.1f}:w={w:.2f}:h={H:.1f}:"
+                     f"color=0xFFE14D@0.72:t=fill:enable='gte(t,{t0:.3f})'")
+    vf = (f"scale={tw}:{th}:force_original_aspect_ratio=increase,"
+          f"crop={tw}:{th},setsar=1,fps={fps:.3f},format=yuv420p,"
+          + ",".join(boxes)
+          + f",fade=t=in:st=0:d=0.3,"
+            f"fade=t=out:st={max(0.0, d - 0.3):.3f}:d=0.3")
+    _run(["ffmpeg", "-y", "-loop", "1", "-framerate", "30", "-t", f"{d:.3f}",
+          "-i", str(png), "-vf", vf, "-an",
+          "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", str(out)])
+
+
 def build_stock_clip(path: str, d: float, info: dict,
                      out: pathlib.Path, start: float = 0.0) -> None:
     """Normalize real footage to source dims/duration: skip any dark leader,
@@ -353,7 +389,7 @@ def render(source: str, plan: dict, words: list, out_path: str,
         if st["at"] < out_dur - 0.5:
             statements.append(st)
 
-    # ── quote SCREENSHOTS: real page, zoomed to the quote when detectable ──
+    # ── quote SCREENSHOTS: real page, zoomed to the quote + highlighter ────
     stmt_bg = {}                       # statement index -> screenshot clip
     if statements:
         try:
@@ -374,16 +410,31 @@ def render(source: str, plan: dict, words: list, out_path: str,
                 continue
             sdir = workdir / "stmts" / str(j)
             sdir.mkdir(parents=True, exist_ok=True)
+            d = float(st.get("dur", 5.0))
+            if shot.get("rect"):
+                outc = sdir / "quote.mp4"
+                try:
+                    build_quote_clip(shot["path"], shot["rect"],
+                                     d, dict(info, w=TW, h=TH), outc)
+                    stmt_bg[j] = str(outc)
+                    print(f"statement {j}: quote page + highlighter sweep "
+                          f"({'zoomed' if shot['zoomed'] else 'full page'})")
+                    continue
+                except Exception as e:  # noqa: BLE001
+                    print(f"statement {j}: sweep failed: {str(e)[:120]}")
             built = build_broll_clips(
-                [{"dur": float(st.get("dur", 5.0))}], {0: shot["path"]},
+                [{"dur": d}], {0: shot["path"]},
                 dict(info, w=TW, h=TH), sdir, zoom=0.05, headroom=1.25)
             if 0 in built:
                 stmt_bg[j] = built[0]
-                print(f"statement {j}: quote page background "
-                      f"({'zoomed' if shot['zoomed'] else 'full page'})")
+                print(f"statement {j}: quote page background (no sweep)")
     ass_path = None
     fontsdir = ""
-    if (cap and cap.get("enabled") and words_out) or title or statements:
+    # text cards only for statements WITHOUT a screenshot — the screenshot
+    # canvas speaks for itself (page + yellow sweep + PiP)
+    card_statements = [st for j, st in enumerate(statements)
+                       if j not in stmt_bg]
+    if (cap and cap.get("enabled") and words_out) or title or card_statements:
         # custom Google Font → install once, libass loads it via fontsdir
         if cap and cap.get("font"):
             got = ensure_font(cap["font"], workdir / "fonts")
@@ -393,7 +444,7 @@ def render(source: str, plan: dict, words: list, out_path: str,
         ass_path = workdir / "captions.ass"
         ass_path.write_text(build_ass(words_out, cap, title,
                                       TW, TH, out_dur,
-                                      statements=statements))
+                                      statements=card_statements))
 
     # ── inputs: 0 = source, 1..n = broll clips, statement shots, then music ──
     inputs = ["-i", source]
@@ -427,11 +478,11 @@ def render(source: str, plan: dict, words: list, out_path: str,
     cat_in = "".join(f"{v}{a}" for v, a in labels)
     parts.append(f"{cat_in}concat=n={len(labels)}:v=1:a=1[vc][ac]")
 
-    # ── PiP windows: page shots + statement cards shrink the source into a
-    #    rounded box in the top-right corner so the card stays readable ─────
+    # ── PiP windows: page shots, quote canvases AND footage b-roll shrink
+    #    the source into a rounded top-right box — you're never gone ────────
     windows = []
     for i, item in enumerate(broll_items):
-        if i in clip_ids and item.get("type") == "page":
+        if i in clip_ids:
             so = map_t(float(item["at"]))
             eo = map_t(min(dur, float(item["at"]) + float(item.get("dur", 4.0))))
             if eo - so >= 0.4:
@@ -469,7 +520,9 @@ def render(source: str, plan: dict, words: list, out_path: str,
         if eo - so < 0.4:
             continue
         nxt = f"[ov{i}]"
-        parts.append(f"[{clip_ids[i]}:v]setpts=PTS-STARTPTS+{so:.3f}*TB[b{i}]")
+        # NOTE: TB is *seconds per tick* — multiply gives ~0. Divide to convert
+        # seconds -> stream ticks (verified: +6.0/TB -> pts_time 6.0).
+        parts.append(f"[{clip_ids[i]}:v]setpts=PTS-STARTPTS+{so:.3f}/TB[b{i}]")
         parts.append(f"{cur}[b{i}]overlay=0:0:"
                      f"enable='between(t,{so:.3f},{eo:.3f})'{nxt}")
         cur = nxt
@@ -481,13 +534,15 @@ def render(source: str, plan: dict, words: list, out_path: str,
         eo = min(out_dur, so + float(st.get("dur", 5.0)))
         if eo - so < 0.5:
             continue
-        parts.append(f"[{sid}:v]setpts=PTS-STARTPTS+{so:.3f}*TB[sb{j}]")
+        parts.append(f"[{sid}:v]setpts=PTS-STARTPTS+{so:.3f}/TB[sb{j}]")
         parts.append(f"{cur}[sb{j}]overlay=0:0:"
                      f"enable='between(t,{so:.3f},{eo:.3f})'[sv{j}]")
         cur = f"[sv{j}]"
 
-    # ── statement cards: dim the frame so the quote reads ───────────────────
+    # ── text-card statements dim the frame; screenshot canvases stay bright ─
     for j, st in enumerate(statements):
+        if j in stmt_bg:
+            continue
         s0 = float(st["at"])
         s1 = min(out_dur, s0 + float(st.get("dur", 5.0)))
         if s1 - s0 < 0.5:
