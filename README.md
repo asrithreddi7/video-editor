@@ -26,11 +26,20 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
 | **Engine** (this repo) | GitHub Actions polls the bot every 5 min. Public repo = **unlimited free minutes** | $0 |
 | **Local Bot API server** | Telegram's own server, built once and cached on the runner — removes the cloud 20 MB cap (2 GB in, 2 GB out) | $0 |
 | **Whisper** (`faster-whisper`, small/int8) | local CPU transcription with word timings | $0 |
-| **Planner** (chain, first hit wins) | **Gemini** `gemini-3.6-flash` — **watches the actual video file** (Files API) → **OpenRouter** free video/image models (`nemotron-3.5-super-vl:free`, `gemma-4-26b:free`) → **Groq** llama-4-scout vision → pollinations `gpt-oss-20b`. **Multi-key rotation** (`*_API_KEYS` comma-separated) stacks free rate limits; 429s rotate to the next key | $0 |
+| **Planner** (chain, first hit wins) | **Gemini** `gemini-3.6-flash` — **watches the actual video file** (Files API) → **OpenRouter** free video/image models → **Groq** `openai/gpt-oss-120b` → **GitHub Models** `gpt-4o-mini` (your PAT — GitHub's free inference tokens) → pollinations `gpt-oss-20b` (keyless). Calls **rotate through the whole ring**, so one provider's quota never blocks a plan; `*_API_KEYS` comma-separated stacks free rate limits | $0 |
 | **Vision** | 8 keyframes ride along for every vision-capable provider; the video itself goes to Gemini when ≤300 MB | $0 |
 | **B-roll footage** | REAL stock **video clips + photos** fetched free from Pexels, Pixabay, Wikimedia Commons, Internet Archive, Openverse, NASA — **no AI-generated imagery ever**; a shot with no real source simply stays plain footage | $0 |
-| **Statements** | sourced quote cards pulled from Wikiquote / Wikipedia and placed by the planner | $0 |
-| **Render** | one ffmpeg graph: cuts → B-roll overlays → burned captions/title/statements → ducked music | $0 |
+| **Page shots** | facts get a **screenshot of the real page** (Wikipedia / *.gov — allowlisted), headless Chrome, cropped to frame; your video shrinks into a **rounded box in the top-right corner** playing over it | $0 |
+| **Statements** | sourced quote cards pulled from Wikiquote / Wikipedia, key phrase highlighted; if real quotes exist but the planner drops them, they're **auto-injected** at non-hook beats | $0 |
+| **Render** | one ffmpeg graph: cuts → blurred-fill 9:16 / 16:9 canvas → B-roll & page overlays → rounded PiP → burned captions/title/statements → ducked music | $0 |
+
+**Controls in the chat:** tap `3w…7w / ✨AI` for words-per-caption, `9:16 / 16:9 / orig`
+for output format, or just type — *"captions in Anton, lime green"*, *"3 words
+per caption"*, *"make it vertical"*. Google Fonts families are downloaded at
+render time; any `#RRGGBB` hex works for caption color.
+
+**Safety nets:** a **cut-vs-transcript check** drops/shrinks any cut that would
+delete unique spoken words, and caption timing never double-draws rows.
 
 **Privacy:** this repo is public *code only*. Your videos are never stored —
 only Telegram `file_id`s, re-downloaded at render time. Transcripts, plans
@@ -67,12 +76,15 @@ Until the three Telegram secrets exist the workflow idles politely
 ```
 .editor.yml        cron */5 + manual dispatch, caches pip/model/bot-server
 scripts/editor.py  orchestrator: updates → ingest / plan / instructions / render
-scripts/plan.py    provider chain (Gemini video → OpenRouter → Groq →
-                   pollinations) + transcript + quotes → validated JSON plan
+scripts/plan.py    provider ring (Gemini video → OpenRouter → Groq →
+                   GitHub Models → pollinations) + transcript + quotes →
+                   validated JSON plan, with the cut safety net
 scripts/media.py   free B-roll: stock video/photo/quote fetchers (Pexels,
                    Pixabay, Wikimedia, Internet Archive, Openverse, NASA,
-                   Wikiquote) — no-key sources work out of the box
-scripts/renderv.py cuts + B-roll overlays + ASS captions/statements + music
+                   Wikiquote) + headless-Chrome page screenshots — no-key
+                   sources work out of the box
+scripts/renderv.py cuts + canvas format + B-roll/PiP overlays + ASS
+                   captions/statements + music
 scripts/tg.py      thin Bot API client (cloud or local server)
 scripts/state.py   private-repo sessions (clone/push, conflict-retried)
 scripts/local_api.sh  builds tdlib/telegram-bot-api once (cached)

@@ -91,17 +91,23 @@ def plan_text(sess: dict) -> str:
         lines.append(f"   +{len(p['cuts']) - 8} more")
     cap = p.get("captions")
     if cap:
-        lines.append(f"🅰 *Captions:* on ({cap['color']}"
-                     f"{', ALL CAPS' if cap.get('all_caps') else ''})")
+        words_pc = int(cap.get("words") or 0)
+        pace = f"{words_pc} words/caption" if words_pc else "auto pace"
+        lines.append(f"🅰 *Captions:* on · {pace} · {cap['color']}"
+                     f"{', ALL CAPS' if cap.get('all_caps') else ''}"
+                     f"{', ' + cap['font'] if cap.get('font') else ''}")
     else:
         lines.append("🅰 *Captions:* off")
     if p.get("title"):
         t = p["title"]
         lines.append(f"🏷 *Title card:* \"{t['text']}\" @ {fmt_t(t['at'])}")
     if p.get("broll"):
-        lines.append(f"🎞 *B-roll:* {len(p['broll'])} shots")
+        pages = sum(1 for b in p["broll"] if b.get("type") == "page")
+        extra = f" · {pages} page shot(s)" if pages else ""
+        lines.append(f"🎞 *B-roll:* {len(p['broll'])} shots{extra}")
     if p.get("statements"):
         lines.append(f"📜 *Statements:* {len(p['statements'])} cards")
+    lines.append(f"📐 *Format:* {p.get('format', 'source')}")
     m = p.get("music") or {}
     if m.get("track") == "ambient":
         lines.append(f"🎵 *Music:* ambient {int(m['volume'] * 100)}%")
@@ -110,14 +116,28 @@ def plan_text(sess: dict) -> str:
     if sess.get("instructions"):
         lines.append(f"\n💬 {len(sess['instructions'])} change(s) applied")
     lines.append("\nReply here with any changes — or tap below.")
+    if cap and not int(cap.get("words") or 0):
+        lines.append("\n❓ *How many words per caption?* Tap 3w–7w below, "
+                     "or ✨AI for my recommended pace.")
     return "\n".join(lines)
 
 
-def plan_markup():
-    return tg.keyboard([
-        [{"text": "✅ Render it", "callback_data": "ed:render"}],
-        [{"text": "🗑 Cancel", "callback_data": "ed:cancel"}],
+def plan_markup(sess: dict = None):
+    rows = [[{"text": "✅ Render it", "callback_data": "ed:render"}],
+            [{"text": "🗑 Cancel", "callback_data": "ed:cancel"}]]
+    p = (sess or {}).get("plan") or {}
+    cap = p.get("captions")
+    if cap:
+        # how many words per caption? 3/4/5/6/7 or let the AI choose
+        rows.insert(1, [
+            {"text": f"{n}w", "callback_data": f"ed:cw:{n}"} for n in (3, 4, 5, 6, 7)
+        ] + [{"text": "✨AI", "callback_data": "ed:cw:0"}])
+    rows.append([
+        {"text": "9:16", "callback_data": "ed:fmt:9:16"},
+        {"text": "16:9", "callback_data": "ed:fmt:16:9"},
+        {"text": "orig", "callback_data": "ed:fmt:source"},
     ])
+    return tg.keyboard(rows)
 
 
 def push_plan_message(sess: dict, chat_id: int) -> None:
@@ -127,7 +147,7 @@ def push_plan_message(sess: dict, chat_id: int) -> None:
             tg.call("editMessageText", {
                 "chat_id": chat_id, "message_id": sess["plan_msg_id"],
                 "text": text, "parse_mode": "Markdown",
-                "reply_markup": plan_markup()})
+                "reply_markup": plan_markup(sess)})
             return
         except tg.TGError as e:
             if "message is not modified" in str(e):
@@ -136,7 +156,7 @@ def push_plan_message(sess: dict, chat_id: int) -> None:
             sess.pop("plan_msg_id", None)
     r = tg.call("sendMessage", {"chat_id": chat_id, "text": text,
                                 "parse_mode": "Markdown",
-                                "reply_markup": plan_markup()})
+                                "reply_markup": plan_markup(sess)})
     sess["plan_msg_id"] = r["message_id"]
 
 
@@ -210,7 +230,8 @@ def handle_video(msg: dict, chat_id: int) -> None:
     if src.stat().st_size <= planner.MAX_VIDEO_MB * 1048576:
         video_uri = planner.upload_video(str(src))
     p = planner.build_plan(tr, info["dur"], [], frames=frames,
-                           quotes=quotes, video=video_uri)
+                           quotes=quotes, video=video_uri,
+                           words=tr["words"])
 
     sess = {
         "status": "awaiting",
@@ -290,7 +311,8 @@ def handle_text(msg: dict, chat_id: int) -> None:
                            sess["instructions"], prev_plan=sess["plan"],
                            frames=sess.get("frames"),
                            quotes=sess.get("quotes"),
-                           video=sess.get("video_uri"))
+                           video=sess.get("video_uri"),
+                           words=sess.get("words"))
     sess["plan"] = p
     push_plan_message(sess, chat_id)
     state.save_session(chat_id, sess)
@@ -306,6 +328,45 @@ def handle_callback(q: dict, chat_id: int) -> None:
         print(f"WARN answerCallbackQuery: {e}")
 
     sess = state.load_session(chat_id)
+
+    # words-per-caption buttons (3w..7w / AI) — instant, no re-plan needed
+    if data.startswith("ed:cw:"):
+        if not sess or not sess.get("plan", {}).get("captions"):
+            return
+        n = int(data.split(":")[2])
+        sess["plan"]["captions"]["words"] = n
+        sess["updated"] = time.time()
+        state.save_session(chat_id, sess)
+        state.push(f"caption pace {n or 'AI'}")
+        try:
+            tg.call("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": (q.get("message") or {}).get("message_id"),
+                "text": plan_text(sess), "parse_mode": "Markdown",
+                "reply_markup": plan_markup(sess)})
+        except tg.TGError as e:
+            print(f"WARN edit cw: {e}")
+        return
+
+    # format buttons: 9:16 / 16:9 / original
+    if data.startswith("ed:fmt:"):
+        if not sess:
+            return
+        fmt = data.split(":", 2)[2]
+        sess["plan"]["format"] = fmt if fmt in ("9:16", "16:9") else "source"
+        sess["updated"] = time.time()
+        state.save_session(chat_id, sess)
+        state.push(f"format {sess['plan']['format']}")
+        try:
+            tg.call("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": (q.get("message") or {}).get("message_id"),
+                "text": plan_text(sess), "parse_mode": "Markdown",
+                "reply_markup": plan_markup(sess)})
+        except tg.TGError as e:
+            print(f"WARN edit fmt: {e}")
+        return
+
     if data == "ed:cancel":
         if sess:
             state.drop(state.session_path(chat_id))

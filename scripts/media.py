@@ -25,6 +25,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import time
 import urllib.parse
 import urllib.request
@@ -730,6 +731,77 @@ def find_statements(query: str, limit: int = 6) -> list:
         except Exception as e:                    # noqa: BLE001
             print(f"media: wikipedia failed: {str(e)[:160]}")
     return out[:limit]
+
+
+# --------------------------------------------------------------------------
+# page screenshots (real public pages — never AI imagery)
+# --------------------------------------------------------------------------
+
+_PAGE_HOSTS = ("en.wikipedia.org", ".gov", ".mil")
+
+_CHROME_CANDIDATES = (
+    "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+)
+
+
+def _allowed_page(url: str) -> bool:
+    """Same allowlist plan.validate() enforces — defence in depth."""
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    return any(host == h or host.endswith(h) for h in _PAGE_HOSTS) or \
+        host.endswith(".gov") or host.endswith(".mil") or \
+        host in ("nasa.gov", "fbi.gov", "cdc.gov", "nist.gov", "nsa.gov",
+                 "noaa.gov")
+
+
+def _chrome() -> str | None:
+    import shutil
+    for cand in _CHROME_CANDIDATES:
+        if shutil.which(cand):
+            return cand
+    return None
+
+
+def screenshot_page(url: str, workdir: pathlib.Path,
+                    w: int, h: int) -> str | None:
+    """Headless-Chrome screenshot of a real public page, cropped to a
+    w×h viewport (no browser chrome in headless mode).
+
+    Returns the PNG path or None (caller drops the shot — never fatal).
+    """
+    if not _allowed_page(url):
+        print(f"media: page URL not allowed: {url}")
+        return None
+    exe = _chrome()
+    if not exe:
+        print("media: no Chrome/Chromium found for page shots")
+        return None
+    workdir.mkdir(parents=True, exist_ok=True)
+    slug = _slug(re.sub(r"[^a-z0-9]+", " ", url.lower()), 40).replace(" ", "_")
+    out = workdir / f"page_{slug or 'shot'}.png"
+    cmd = [exe, "--headless=new", "--disable-gpu", "--no-sandbox",
+           "--disable-dev-shm-usage", "--hide-scrollbars",
+           "--disable-extensions", "--run-all-compositor-stages-before-draw",
+           f"--window-size={w},{h}", "--virtual-time-budget=12000",
+           f"--screenshot={out}", url]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=60)
+    except Exception as e:  # noqa: BLE001
+        print(f"media: screenshot failed: {type(e).__name__}: {str(e)[:120]}")
+        return None
+    if not out.exists() or out.stat().st_size < 8000:
+        print(f"media: empty screenshot for {url}")
+        try:
+            out.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    return str(out)
 
 
 # --------------------------------------------------------------------------

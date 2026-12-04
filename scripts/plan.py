@@ -51,21 +51,34 @@ OPENROUTER_MODELS = [m for m in re.split(
         "google/gemma-4-26b-a4b-it:free,"
         "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free")) if m]
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
-GROQ_VISION_MODEL = os.environ.get("GROQ_VISION_MODEL",
-                                   "meta-llama/llama-4-scout-17b-16e-instruct")
+# (Cloudflare 1010s urllib's default UA — _post always sends a browser UA)
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_VISION_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
+# GitHub Models (models.github.ai) — free inference on the Actions PAT: the
+# "free tokens" everyone quotes. Text+vision, rate-limited per account.
+GH_MODELS_URL = "https://models.github.ai/inference/chat/completions"
+GH_MODELS_TOKEN = os.environ.get("GH_MODELS_TOKEN",
+                                 os.environ.get("GITHUB_TOKEN", ""))
+GH_MODELS_MODEL = os.environ.get("GH_MODELS_MODEL", "openai/gpt-4o-mini")
 MAX_VIDEO_MB = 300          # Gemini upload cap (bigger -> frames instead)
+BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0.0.0 Safari/537.36")
 
 SYSTEM = """You are a professional short-form video editor working from a transcript.
 You produce an EDIT PLAN as ONE minified JSON object, nothing else.
 
 Schema (all times are SOURCE seconds, floats):
 {"summary":"<one line>","cuts":[{"start":0.0,"end":0.0,"why":"<short reason>"}],
- "captions":{"enabled":true,"all_caps":false,"color":"#FFD54A"} or null,
+ "captions":{"enabled":true,"all_caps":false,"color":"#FFD54A","words":0,
+             "font":"GoogleFontFamily"} or null,
  "title":{"text":"<=30 chars","at":0.0,"dur":2.5} or null,
- "broll":[{"at":0.0,"dur":4.0,"prompt":"3-8 word REAL footage search phrase"}],
- "statements":[{"at":0.0,"dur":5.0,"text":"<=24 words","source":"name"}],
- "music":{"track":"ambient" or "none","volume":0.15}}
+ "broll":[{"at":0.0,"dur":4.0,"prompt":"3-8 word REAL search phrase",
+           "type":"footage" or "page","url":"https://..."}],
+ "statements":[{"at":0.0,"dur":5.0,"text":"<=24 words","source":"name",
+                "highlight":"2-5 words"}],
+ "music":{"track":"ambient" or "none","volume":0.15},
+ "format":"source" or "9:16" or "16:9"}
 
 EDITING RULES (talking-head craft — these override your instincts):
 - Silence: remove dead air longer than 0.7s; leave short natural pauses
@@ -80,26 +93,49 @@ EDITING RULES (talking-head craft — these override your instincts):
   remove. Fillers INSIDE sentences: only clusters or long ones; a single "um"
   sounds natural, don't over-cut.
 - NEVER reorder or rewrite content, and NEVER cut story content. Cuts must
-  not overlap, must be inside [0, duration], each 0.3-45s, max 14 total. The
-  remaining material must still flow as one continuous piece.
+  not overlap, must be inside [0, duration], each 0.3-45s, max 14 total.
+  CUT SAFETY: every cut must fall entirely inside a silence you can SEE in
+  the timestamped transcript (the gap between line times), or remove a
+  clearly duplicated take/filler that the transcript shows twice. If a cut's
+  span covers words the transcript shows as unique content, IT IS INVALID —
+  shrink it to the silent gap or drop it. The pipeline re-checks every cut
+  against the transcript and silently drops any cut that swallows real
+  speech, so proposing one wastes a round trip.
+  The remaining material must still flow as one continuous piece.
 - captions: default ON for speech videos: {"enabled":true,"all_caps":false,
-  "color":"#FFD54A"}. Use null only if the user asked for none.
+  "color":"#FFD54A"}. Use null only if the user asked for none. "words" is
+  words-per-caption pacing: 3, 4, 5, 6, 7 or 0 = your recommended choice
+  for this footage (default 0 unless the user said otherwise). "font" is a
+  Google Fonts family name (e.g. "Anton", "Bebas Neue", "Montserrat") when
+  the user names one — otherwise omit it.
 - title: a punchy <=30-char title card at a natural opening beat (usually
   at:0-3s, dur 2.0-3.5s), or null if the user asked for none.
-- b-roll: decoration is forbidden — add a shot ONLY where it communicates
-  (a list, a number, a place, an object, a process, a before/after). Light
-  cadence: about one shot per 30-60s of speech; leave personal/emotional
-  lines on plain footage — plenty of the video stays plain. Each shot 3-6s.
-  ONLY REAL footage/photos are fetched (Pexels, Pixabay, Wikimedia Commons,
-  Internet Archive, NASA, Openverse) — AI-generated imagery is forbidden; for
-  factual or archival claims write an archival-style search phrase ("1960s
-  archive street", "nasa earth orbit"). Prompt = literal 3-8 word search
-  phrase, no prose. If nothing real could match, place it on a subject that
-  exists in reality or return []. Never cover the hook or emotional peaks.
-- statements: if a QUOTES list was provided, you may place 0-3 of them as
-  on-screen text cards reinforcing the spoken idea at non-hook moments —
-  use ONLY quotes from that list, keep their exact wording, keep their
-  "source". If no quotes list exists, statements must be [].
+- b-roll: the shot must be a LITERAL visualization of the words spoken at
+  that timestamp — narration says "car" -> show cars; names a place,
+  person, object or process -> show exactly that. Search phrases must reuse
+  the spoken nouns. Unrelated stock filler is forbidden.
+  When a shot is about a FACT, a claim, a statistic, history or an
+  institution, prefer a PAGE SHOT: set "type":"page" and "url" to a public
+  page that proves it (en.wikipedia.org/wiki/..., nasa.gov, fbi.gov,
+  cdc.gov, nist.gov, reputable encyclopedias). The pipeline screenshots
+  the real page, crops it to frame and plays it with the speaker shrunk
+  into a rounded corner box. Only URLs you are confident exist — when
+  unsure use "type":"footage" (the default).
+  Footage/photos: only REAL sources (Pexels, Pixabay, Wikimedia Commons,
+  Internet Archive, NASA, Openverse) — AI imagery is forbidden; for
+  archival claims write an archival-style phrase ("1960s archive street").
+  Prompt = literal 3-8 word search phrase made of spoken nouns. Light
+  cadence: one shot per 20-45s; leave personal/emotional lines plain; each
+  shot 3-6s; never cover the hook or emotional peaks. If nothing real can
+  match, drop the shot — a smaller broll list beats filler.
+- statements: if a QUOTES list was provided, place 1-3 of them as on-screen
+  cards reinforcing the spoken idea at non-hook moments (only if the quotes
+  fit; else []). Keep wording EXACT and keep "source". Also add
+  "highlight":"<2-5 exact words from the quote>" — the key phrase that
+  should pop in accent color on the card.
+- format: "source" (match input dimensions), "9:16" (vertical, blurred
+  padding) or "16:9" (landscape) — pick "9:16" for horizontal footage meant
+  for Shorts unless the user says otherwise.
 - FRAMES/VIDEO: you may receive evenly spaced stills, or the actual video
   file. Use them to (a) place b-roll where the picture is static or
   repetitive, (b) pick stock-search phrases matching the real location and
@@ -126,16 +162,21 @@ def _fmt_t(t: float) -> str:
     return f"{int(t // 60)}:{int(t % 60):02d}"
 
 
-def _post(url, payload, headers=None, timeout=180):
+def _post(url, payload, headers=None, timeout=180, raw=False):
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", **(headers or {})})
+        headers={"Content-Type": "application/json",
+                 "User-Agent": BROWSER_UA, **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read() or b"{}")
+        body = r.read() or b"{}"
+    if raw:
+        return body.decode("utf-8", "replace")     # GitHub Models may be plain
+    return json.loads(body)
 
 
 def _get(url, headers=None, timeout=60):
-    req = urllib.request.Request(url, headers=headers or {})
+    req = urllib.request.Request(
+        url, headers={"User-Agent": BROWSER_UA, **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r, json.loads(r.read() or b"{}")
 
@@ -330,7 +371,41 @@ def _groq(system, text, frames, temperature) -> str:
     raise RuntimeError("groq: " + " | ".join(errors)[:400])
 
 
-# ── 4. pollinations: keyless fallback ───────────────────────────────────────
+# ── 4. GitHub Models: free inference on the Actions PAT ──────────────────────
+def _ghmodels(system, text, frames, temperature) -> str:
+    """GitHub Models marketplace — free tokens, rate-limited per account.
+    Response may be OpenAI JSON or (for some deployments) plain text."""
+    if not GH_MODELS_TOKEN:
+        raise RuntimeError("no GH_MODELS_TOKEN/GITHUB_TOKEN")
+    if frames:
+        content = [{"type": "text", "text": text}]
+        content += [{"type": "image_url",
+                     "image_url": {"url": "data:image/jpeg;base64," + b}}
+                    for b in frames[:6]]
+        msgs = [{"role": "system", "content": system},
+                {"role": "user", "content": content}]
+    else:
+        msgs = [{"role": "system", "content": system},
+                {"role": "user", "content": text}]
+    raw = _post(GH_MODELS_URL,
+                {"model": GH_MODELS_MODEL, "messages": msgs,
+                 "temperature": temperature, "max_tokens": 4096},
+                {"Authorization": f"Bearer {GH_MODELS_TOKEN}",
+                 "X-GitHub-Api-Version": "2025-04-01"},
+                timeout=180, raw=True)
+    raw = (raw or "").strip()
+    try:
+        data = json.loads(raw)
+        txt = (data.get("choices") or [{}])[0].get(
+            "message", {}).get("content") or ""
+    except (ValueError, AttributeError, TypeError):
+        txt = raw                      # plain-text reply is still a reply
+    if not txt.strip():
+        raise RuntimeError(f"empty reply: {raw[:160]}")
+    return txt
+
+
+# ── 5. pollinations: keyless fallback ───────────────────────────────────────
 def _pollinations(system, text, temperature) -> str:
     data = _post(POLLINATIONS,
                  {"model": "gpt-oss-20b",
@@ -341,15 +416,23 @@ def _pollinations(system, text, temperature) -> str:
 
 
 def complete(system, text, frames=None, video=None, temperature=0.4) -> str:
-    """Provider chain — first success wins, every failure logged."""
+    """Provider chain with SHARED LOAD: every provider with keys is in the
+    ring; the starting point rotates per call so no single quota absorbs
+    all the work. First success wins, every failure logged, and a provider
+    that fails keeps rotating to the next one in this call."""
     chain = [
         ("gemini", lambda: _gemini(system, text, frames, video, temperature)),
         ("openrouter", lambda: _openrouter(system, text, frames, temperature)),
         ("groq", lambda: _groq(system, text, frames, temperature)),
+        ("github", lambda: _ghmodels(system, text, frames, temperature)),
         ("pollinations", lambda: _pollinations(system, text, temperature)),
     ]
+    # rotate starting index: 1 call to each in turn -> quotas deplete evenly
+    start = complete._rr % len(chain)
+    complete._rr += 1
+    ring = chain[start:] + chain[:start]
     tried = []
-    for name, fn in chain:
+    for name, fn in ring:
         try:
             out = fn()
             if out and out.strip():
@@ -363,11 +446,16 @@ def complete(system, text, frames=None, video=None, temperature=0.4) -> str:
     raise RuntimeError("all planners failed: " + " | ".join(tried))
 
 
+complete._rr = int(time.time()) % 5   # spread load across days too
+
+
 # ── plan building ───────────────────────────────────────────────────────────
 def build_plan(transcript: dict, duration: float, instructions: list,
                prev_plan: dict = None, frames: list = None,
-               quotes: list = None, video: dict = None) -> dict:
-    """frames = base64 JPEGs; quotes = [{"text","source"}]; video = Gemini uri."""
+               quotes: list = None, video: dict = None,
+               words: list = None) -> dict:
+    """frames = base64 JPEGs; quotes = [{"text","source"}]; video = Gemini uri;
+    words = Whisper word timings (fuels the cut safety net)."""
     lines = transcript.get("lines", [])
     body, used = [], 0
     for ln in lines:
@@ -399,7 +487,33 @@ def build_plan(transcript: dict, duration: float, instructions: list,
 
     raw = complete(SYSTEM, "\n\n".join(user), frames=frames, video=video,
                    temperature=0.4)
-    return validate(_parse_json(raw), duration)
+    out = validate(_parse_json(raw), duration, words=words)
+    if quotes and not out["statements"]:
+        # STATEMENT AUTO-INJECTION: real sourced quotes exist but the
+        # planner (a weak fallback, say) dropped them — place the best 1-2
+        # ourselves at non-hook beats rather than showing zero proof cards.
+        _inject_statements(out, quotes, duration)
+        print(f"statements auto-injected: {len(out['statements'])}")
+    return out
+
+
+def _inject_statements(plan: dict, quotes: list, duration: float) -> None:
+    """Place 1-2 quotes as cards when the planner returned none."""
+    if duration < 25:
+        return
+    beats = [duration * 0.55, duration * 0.75]
+    for q, at in zip(quotes[:2], beats):
+        dur = 5.0
+        if at + dur > duration:
+            at = max(8.0, duration - dur - 2.0)
+        # never cover the hook (first 8s) or an existing card
+        if at < 8.0 or any(abs(at - s["at"]) < 6 for s in plan["statements"]):
+            continue
+        plan["statements"].append({
+            "at": round(at, 2), "dur": dur,
+            "text": str(q.get("text", ""))[:220],
+            "source": str(q.get("source", ""))[:60],
+            "highlight": ""})
 
 
 def _parse_json(raw: str) -> dict:
@@ -421,8 +535,89 @@ def _num(v, lo, hi, default=0.0) -> float:
     return max(lo, min(hi, v))
 
 
-def validate(plan: dict, duration: float) -> dict:
-    """Clamp every field — the renderer only ever sees safe values."""
+def _speech_inside(c: dict, words: list) -> tuple:
+    """(spoken_seconds, word_count) overlapping a cut window."""
+    s, e = c["start"], c["end"]
+    spoke, n = 0.0, 0
+    for w in words:
+        ws, we = float(w["s"]), float(w["e"])
+        ov = min(we, e) - max(ws, s)
+        if ov > 0:
+            spoke += ov
+            n += 1
+    return spoke, n
+
+
+def guard_cuts(cuts: list, words: list, duration: float) -> list:
+    """CUT SAFETY NET: a cut may only remove silence or duplicated speech.
+
+    For every cut we measure how much unique speech it would swallow:
+      * >60% of the cut is spoken AND it isn't an obvious retake window
+        (the transcript shows those words once, not twice) -> DROP it.
+      * partially guilty -> shrink the cut inward to the biggest silent
+        gap inside it; drop if what remains is < 0.3s.
+    Retakes/fillers (why text mentioning them) keep higher trust because
+    removing repeated words is exactly the job — but they still can't eat
+    more than 60% speech over 3 continuous seconds.
+    """
+    if not words:
+        return cuts
+    out = []
+    dropped = []
+    for c in cuts:
+        spoke, nwords = _speech_inside(c, words)
+        span = c["end"] - c["start"]
+        if span <= 0:
+            continue
+        retake = re.search(r"retake|redo|repeat|again|duplicate|filler|"
+                           r"false start|restart|stumble|um|uh", c.get("why", ""),
+                           re.I)
+        # speech-heavy cut: trusted only if small, or clearly a retake
+        if spoke / span > 0.60:
+            if retake and spoke <= 3.0 and nwords <= 14:
+                out.append(c)                     # plausible removed take
+                continue
+            dropped.append(f"{c['start']:.1f}-{c['end']:.1f} "
+                           f"({int(spoke / span * 100)}% speech): {c['why']}")
+            continue
+        # partially speech: shrink to the largest silent gap inside
+        if nwords:
+            gaps, pos = [], c["start"]
+            for w in sorted((w for w in words
+                             if float(w["e"]) > c["start"]
+                             and float(w["s"]) < c["end"]),
+                            key=lambda w: float(w["s"])):
+                ws = max(float(w["s"]), c["start"])
+                if ws - pos >= 0.3:
+                    gaps.append((pos, ws))
+                pos = max(pos, float(w["e"]))
+            if c["end"] - pos >= 0.3:
+                gaps.append((pos, c["end"]))
+            if not gaps:
+                dropped.append(f"{c['start']:.1f}-{c['end']:.1f} "
+                               f"(no silence inside): {c['why']}")
+                continue
+            a, b = max(gaps, key=lambda g: g[1] - g[0])
+            if b - a < 0.3:
+                dropped.append(f"{c['start']:.1f}-{c['end']:.1f} "
+                               f"(gap too small): {c['why']}")
+                continue
+            out.append({**c, "start": round(a, 2), "end": round(b, 2),
+                        "why": (c["why"] + " ·trimmed").strip()})
+            continue
+        out.append(c)
+    if dropped:
+        print("cut safety net dropped/shrunk: " + " | ".join(dropped))
+    return out
+
+
+def validate(plan: dict, duration: float, words: list = None) -> dict:
+    """Clamp every field — the renderer only ever sees safe values.
+
+    `words` (Whisper word timings) enables the CUT SAFETY NET: any cut that
+    swallows unique spoken words is shrunk to the silent gap inside it, or
+    dropped entirely — a planner can no longer delete real speech.
+    """
     out = {
         "summary": str(plan.get("summary", ""))[:400],
         "cuts": [],
@@ -431,7 +626,11 @@ def validate(plan: dict, duration: float) -> dict:
         "broll": [],
         "statements": [],
         "music": {"track": "none", "volume": 0.15},
+        "format": "source",
     }
+    out["format"] = ("9:16" if str(plan.get("format", "")).strip().startswith("9")
+                     else "16:9" if str(plan.get("format", "")).strip()
+                     .startswith("16") else "source")
 
     cuts = []
     for c in plan.get("cuts") or []:
@@ -462,15 +661,23 @@ def validate(plan: dict, duration: float) -> dict:
         if e - s >= 0.3:
             c["start"], c["end"] = round(s, 2), round(e, 2)
     out["cuts"] = merged[:14]
+    if words:
+        out["cuts"] = guard_cuts(out["cuts"], words, duration)
 
     cap = plan.get("captions")
     if isinstance(cap, dict) and cap.get("enabled", True):
         color = str(cap.get("color", "#FFD54A"))
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
             color = "#FFD54A"
+        words_pc = int(_num(cap.get("words"), 0, 7, 0))
+        font = str(cap.get("font", "")).strip()
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9 ]{0,40}", font):
+            font = ""
         out["captions"] = {"enabled": True,
                            "all_caps": bool(cap.get("all_caps", False)),
-                           "color": color}
+                           "color": color,
+                           "words": words_pc,
+                           "font": font}
 
     ttl = plan.get("title")
     if isinstance(ttl, dict) and str(ttl.get("text", "")).strip():
@@ -479,15 +686,31 @@ def validate(plan: dict, duration: float) -> dict:
                         "dur": _num(ttl.get("dur"), 1.0, 5.0, 2.5)}
 
     for b in plan.get("broll") or []:
-        if not isinstance(b, dict) or not str(b.get("prompt", "")).strip():
+        if not isinstance(b, dict):
+            continue
+        # page shot: only allow confirmed public-encyclopedia/institution URLs
+        btype = "footage"
+        url = ""
+        if str(b.get("type", "")).strip() == "page":
+            u = str(b.get("url", "")).strip()
+            if re.match(r"^https://(en\.wikipedia\.org|[^/]*\.(?:gov|mil))/",
+                        u) or re.match(
+                        r"^https://(www\.)?(nasa|fbi|cdc|nist|nsa|noaa)\.gov/",
+                        u):
+                btype, url = "page", u
+        if btype != "page" and not str(b.get("prompt", "")).strip():
             continue
         at = _num(b.get("at"), 0, duration)
         dur = _num(b.get("dur"), 2.0, 8.0, 4.0)
         if at + dur > duration:
             at = max(0, duration - dur)
-        out["broll"].append({"at": round(at, 2), "dur": round(dur, 2),
-                             "prompt": str(b["prompt"]).strip()[:600]})
-        if len(out["broll"]) >= 6:
+        item = {"at": round(at, 2), "dur": round(dur, 2),
+                "prompt": str(b.get("prompt", "")).strip()[:600],
+                "type": btype}
+        if url:
+            item["url"] = url
+        out["broll"].append(item)
+        if len(out["broll"]) >= 8:
             break
 
     for s in plan.get("statements") or []:
@@ -497,10 +720,14 @@ def validate(plan: dict, duration: float) -> dict:
         dur = _num(s.get("dur"), 3.0, 8.0, 5.0)
         if at + dur > duration:
             at = max(0, duration - dur)
+        text = str(s["text"]).strip()[:220]
+        hl = str(s.get("highlight", "")).strip()[:80]
+        if hl and hl.lower() not in text.lower():
+            hl = ""
         out["statements"].append({
             "at": round(at, 2), "dur": round(dur, 2),
-            "text": str(s["text"]).strip()[:220],
-            "source": str(s.get("source", "")).strip()[:60]})
+            "text": text, "source": str(s.get("source", "")).strip()[:60],
+            "highlight": hl})
         if len(out["statements"]) >= 3:
             break
 

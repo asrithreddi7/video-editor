@@ -22,7 +22,7 @@ import sys
 import time
 
 import timeline
-from captions import build_ass, words_to_output
+from captions import build_ass, ensure_font, words_to_output
 
 FPS_FALLBACK = 30
 
@@ -126,13 +126,35 @@ _STYLE_DROP = {
     "illustration", "clear", "focal", "point", "well", "subject",
     "subtitles", "gibberish", "letters", "typed", "aspect", "ratio"}
 
+# narration glue words that match nothing in a stock library
+_FILLER = {
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "at", "is",
+    "are", "was", "were", "be", "been", "he", "she", "it", "they", "we",
+    "you", "i", "his", "her", "their", "this", "that", "with", "for",
+    "from", "as", "by", "but", "not", "just", "then", "when", "into",
+    "over", "out", "up", "down", "about", "like", "into", "very", "really",
+    "walks", "walked", "says", "said", "talks", "talked", "looks", "looked",
+    "sees", "saw", "goes", "went", "comes", "came", "turns", "turned",
+    "starts", "started", "stops", "stopped", "gets", "got", "have", "has",
+    "had", "will", "would", "could", "can", "may", "one", "two", "after",
+    "before", "while", "because", "there", "here", "now", "still"}
+
 
 def stock_query(prompt: str) -> str:
-    """3-8 literal words for a stock-footage search."""
+    """3-6 literal, concrete words for a stock-footage search.
+
+    Tightened for SEMANTIC MATCH: keeps only the narration's concrete nouns
+    (the thing you'd actually type into a stock library) in the order they
+    were spoken, so 'a police car speeds past' -> 'police car speeds'
+    instead of 'police car speeds past a a'. """
     import re
-    words = [w for w in re.sub(r"[^\w'\-]+", " ", prompt).split()
-             if w.lower() not in _STYLE_DROP][:8]
-    return " ".join(words) or prompt[:60]
+    raw = [w for w in re.sub(r"[^\w'\-]+", " ", str(prompt)).split()]
+    words = [w for w in raw
+             if w.lower() not in _STYLE_DROP and w.lower() not in _FILLER
+             and len(w.lower()) > 2]
+    if not words:
+        words = [w for w in raw if w.lower() not in _STYLE_DROP][:6]
+    return " ".join(words[:6]) or str(prompt)[:60]
 
 
 def build_stock_clip(path: str, d: float, info: dict,
@@ -150,19 +172,39 @@ def build_stock_clip(path: str, d: float, info: dict,
 
 
 def gather_broll(items: list, workdir: pathlib.Path, info: dict) -> dict:
-    """Resolve each B-roll item to an overlay clip:
-    real stock VIDEO -> stock PHOTO (Ken-Burns) -> AI-generated still.
+    """Resolve each B-roll item to an overlay clip.
+
+    footage: stock VIDEO -> stock PHOTO (Ken-Burns) -> dropped (never AI).
+    page:    headless-Chrome screenshot of the real URL -> slow-drift clip;
+             if the screenshot fails the shot is DROPPED (a page shot with
+             no page is worse than plain footage).
     Any step failing just drops to the next — never fatal."""
     if not items:
         return {}
     workdir.mkdir(parents=True, exist_ok=True)
-    clips, imgs = {}, {}
+    clips, imgs, pages = {}, {}, {}
     try:
         import media                      # stock video/photo/quote fetchers
     except ImportError:
         media = None
     for i, item in enumerate(items):
         d = float(item.get("dur", 4.0))
+
+        # ── page shot: screenshot the real public page (no stock search) ──
+        if item.get("type") == "page" and item.get("url") and media:
+            try:
+                shot = media.screenshot_page(item["url"], workdir,
+                                             info["w"], info["h"])
+            except Exception as e:  # noqa: BLE001
+                print(f"page screenshot[{i}] {type(e).__name__}: {str(e)[:120]}")
+                shot = None
+            if shot:
+                pages[i] = shot
+                print(f"broll[{i}] PAGE screenshot: {item['url']}")
+                continue
+            print(f"broll[{i}] page screenshot failed — shot dropped")
+            continue
+
         q = stock_query(item.get("prompt", ""))
         if media:
             try:
@@ -194,14 +236,21 @@ def gather_broll(items: list, workdir: pathlib.Path, info: dict) -> dict:
         print(f"broll[{i}] no real media found for {q!r} — skipped")
     if imgs:
         clips.update(build_broll_clips(items, imgs, info, workdir))
+    if pages:
+        clips.update(build_broll_clips(items, pages, info, workdir,
+                                       zoom=0.06, headroom=1.3))
     return clips
 
 
-def build_broll_clips(items, images, info, workdir: pathlib.Path) -> dict:
-    """Ken-Burns clip per B-roll item: {index: clip_path}."""
+def build_broll_clips(items, images, info, workdir: pathlib.Path,
+                      zoom: float = 0.10, headroom: float = 2.0) -> dict:
+    """Ken-Burns clip per B-roll item: {index: clip_path}.
+
+    zoom = how far the drift pushes in; headroom = upscale before the pan
+    (pages use less headroom so text stays sharp)."""
     clips = {}
     w, h, fps = info["w"], info["h"], info["fps"]
-    hw, hh = min(w * 2, w + 1080), min(h * 2, h + 1080)   # zoom headroom, capped
+    hw, hh = min(int(w * headroom), w + 1080), min(int(h * headroom), h + 1080)
     for i, item in enumerate(items):
         img = images.get(i)
         if not img:
@@ -225,6 +274,38 @@ def build_broll_clips(items, images, info, workdir: pathlib.Path) -> dict:
     return clips
 
 
+def _canvas(w: int, h: int, fmt: str) -> tuple:
+    """Output canvas for the requested format (always an exact aspect).
+
+    "9:16" -> vertical canvas (long edge preserved) with blurred-fill
+    letterboxing added by the render graph; "16:9" -> landscape; "source"
+    keeps the input dims."""
+    if fmt == "9:16":
+        if w >= h:
+            cw = min(w, h)
+            return cw, int(round(cw * 16 / 9 / 2) * 2)
+        return int(round(h * 9 / 16 / 2) * 2), h
+    if fmt in ("16:9", "landscape"):
+        if h >= w:
+            ch = min(w, h)
+            return int(round(ch * 16 / 9 / 2) * 2), ch
+        return w, int(round(w * 9 / 16 / 2) * 2)
+    return w, h
+
+
+def _round_alpha(w: int, h: int, r: int) -> str:
+    """geq alpha expression: opaque rounded rectangle, transparent corners.
+
+    Verified recipe (ffmpeg geq on yuva420p needs lum/cb/cr passthrough plus
+    `a=`): four corner circles of radius r are punched out."""
+    w1, h1, rr = w - 1 - r, h - 1 - r, r * r
+    return ("if(lt(X,{r})*lt(Y,{r})*gt(pow(X-{r},2)+pow(Y-{r},2),{rr}),0,"
+            "if(gt(X,{w1})*lt(Y,{r})*gt(pow(X-{w1},2)+pow(Y-{r},2),{rr}),0,"
+            "if(lt(X,{r})*gt(Y,{h1})*gt(pow(X-{r},2)+pow(Y-{h1},2),{rr}),0,"
+            "if(gt(X,{w1})*gt(Y,{h1})*gt(pow(X-{w1},2)+pow(Y-{h1},2),{rr}),"
+            "0,255))))").format(r=r, w1=w1, h1=h1, rr=rr)
+
+
 def render(source: str, plan: dict, words: list, out_path: str,
            workdir: pathlib.Path, music_path: str = None,
            on_progress=None, notify=None) -> dict:
@@ -232,6 +313,10 @@ def render(source: str, plan: dict, words: list, out_path: str,
     notify(text) — phase-change messages (B-roll fetching etc)."""
     info = probe(source)
     dur = info["dur"]
+    TW, TH = _canvas(info["w"], info["h"],
+                     str(plan.get("format") or "source"))
+    canvas = {"w": TW, "h": TH, "fps": info["fps"], "dur": dur,
+              "has_audio": info["has_audio"]}
     # skill rule #1: never slice through a spoken word
     cuts = timeline.snap_to_words(plan.get("cuts") or [], words)
     cuts = timeline.normalize(dur, cuts)
@@ -244,11 +329,12 @@ def render(source: str, plan: dict, words: list, out_path: str,
     workdir.mkdir(parents=True, exist_ok=True)
 
     # ── B-roll: stock video → stock photo → real footage only ─────────────
+    # (harvested/clipped at CANVAS dims so overlays cover the output frame)
     broll_items = plan.get("broll") or []
     if broll_items and notify:
         notify(f"📼 fetching real stock footage for "
                f"{len(broll_items)} shot(s)…")
-    clips = gather_broll(broll_items, workdir, info)
+    clips = gather_broll(broll_items, workdir, dict(info, w=TW, h=TH))
 
     # ── captions + title (output timeline) ──────────────────────────────────
     words_out = words_to_output(words, cuts)
@@ -262,10 +348,17 @@ def render(source: str, plan: dict, words: list, out_path: str,
         if st["at"] < out_dur - 0.5:
             statements.append(st)
     ass_path = None
+    fontsdir = ""
     if (cap and cap.get("enabled") and words_out) or title or statements:
+        # custom Google Font → install once, libass loads it via fontsdir
+        if cap and cap.get("font"):
+            got = ensure_font(cap["font"], workdir / "fonts")
+            if got:
+                cap = dict(cap, _font=got)
+                fontsdir = str(workdir / "fonts")
         ass_path = workdir / "captions.ass"
         ass_path.write_text(build_ass(words_out, cap, title,
-                                      info["w"], info["h"], out_dur,
+                                      TW, TH, out_dur,
                                       statements=statements))
 
     # ── inputs: 0 = source, 1..n = broll clips, then optional music ─────────
@@ -294,7 +387,39 @@ def render(source: str, plan: dict, words: list, out_path: str,
     # concat needs SEGMENT order: [v0][a0][v1][a1]... (not videos then audios)
     cat_in = "".join(f"{v}{a}" for v, a in labels)
     parts.append(f"{cat_in}concat=n={len(labels)}:v=1:a=1[vc][ac]")
-    cur = "[vc]"
+
+    # ── PiP windows: page shots + statement cards shrink the source into a
+    #    rounded box in the top-right corner so the card stays readable ─────
+    windows = []
+    for i, item in enumerate(broll_items):
+        if i in clip_ids and item.get("type") == "page":
+            so = map_t(float(item["at"]))
+            eo = map_t(min(dur, float(item["at"]) + float(item.get("dur", 4.0))))
+            if eo - so >= 0.4:
+                windows.append((so, eo))
+    for st in statements:
+        s0 = float(st["at"])
+        s1 = min(out_dur, s0 + float(st.get("dur", 5.0)))
+        if s1 - s0 >= 0.5:
+            windows.append((s0, s1))
+
+    # ── output canvas: blurred letterbox when the format differs ───────────
+    if (TW, TH) != (info["w"], info["h"]):
+        parts.append("[vc]split=2[c1][c2]")
+        parts.append(f"[c1]scale={TW}:{TH}:force_original_aspect_ratio=increase,"
+                    f"crop={TW}:{TH},gblur=sigma=24,eq=brightness=-0.06[cbg]")
+        parts.append(f"[c2]scale={TW}:{TH}:"
+                    f"force_original_aspect_ratio=decrease[cfg]")
+        parts.append("[cbg][cfg]overlay=(W-w)/2:(H-h)/2:format=auto[vbase]")
+    else:
+        parts.append("[vc]null[vbase]")
+    # one split copy per PiP window + the base the overlay chain reads
+    base = "[vbase]"
+    if windows:
+        splits = "".join(f"[pp{k}]" for k in range(len(windows)))
+        parts.append(f"[vbase]split={len(windows) + 1}[bg0]{splits}")
+        base = "[bg0]"
+    cur = base
 
     # ── B-roll overlays on the OUTPUT timeline ──────────────────────────────
     for i, item in enumerate(broll_items):
@@ -310,9 +435,36 @@ def render(source: str, plan: dict, words: list, out_path: str,
                      f"enable='between(t,{so:.3f},{eo:.3f})'{nxt}")
         cur = nxt
 
-    # ── captions / title burn-in ───────────────────────────────────────────
+    # ── statement cards: dim the frame so the quote reads ───────────────────
+    for j, st in enumerate(statements):
+        s0 = float(st["at"])
+        s1 = min(out_dur, s0 + float(st.get("dur", 5.0)))
+        if s1 - s0 < 0.5:
+            continue
+        parts.append(f"{cur}drawbox=x=0:y=0:w=iw:h=ih:color=black@0.45:"
+                     f"t=fill:enable='between(t,{s0:.3f},{s1:.3f})'[dw{j}]")
+        cur = f"[dw{j}]"
+
+    # ── PiP box: rounded corners, source footage, top-right ─────────────────
+    if windows:
+        m = max(8, TW // 40)
+        pw = int(TW * (0.40 if TH > TW else 0.30))
+        pw -= pw % 2
+        ph = int(round(pw * TH / TW / 2) * 2)
+        ph -= ph % 2
+        alpha = _round_alpha(pw, ph, max(6, pw // 14))
+        for k, (so, eo) in enumerate(windows):
+            parts.append(
+                f"[pp{k}]scale={pw}:{ph},format=yuva420p,"
+                f"geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='{alpha}'[pip{k}]")
+            parts.append(f"{cur}[pip{k}]overlay=W-w-{m}:{m}:format=auto:"
+                         f"enable='between(t,{so:.3f},{eo:.3f})'[ps{k}]")
+            cur = f"[ps{k}]"
+
+    # ── captions / title burn-in ─────────────────────────────────────────────
     if ass_path:
-        parts.append(f"{cur}subtitles='{_esc(str(ass_path))}'[vout]")
+        fd = f":fontsdir='{_esc(fontsdir)}'" if fontsdir else ""
+        parts.append(f"{cur}subtitles='{_esc(str(ass_path))}'{fd}[vout]")
     else:
         parts.append(f"{cur}null[vout]")
 
