@@ -25,6 +25,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import time
 import urllib.error
@@ -475,6 +476,96 @@ def _archive_video(query: str, workdir: pathlib.Path):
     return None
 
 
+def _nasa_video(query: str, workdir: pathlib.Path):
+    """images-api.nasa.gov — real NASA footage, keyless, no signup.
+
+    The user's b-roll pool was missing NASA video entirely (only images);
+    this adds mission/space footage as a first-class source."""
+    if "nasa" in _DEAD:
+        return None
+    dl = _deadline()
+    url = ("https://images-api.nasa.gov/search?media_type=video"
+           "&page_size=6&q=" + urllib.parse.quote(query))
+    try:
+        data = _get_json(url)
+    except Exception as e:                        # noqa: BLE001
+        _maybe_dead("nasa", e)
+        raise
+    for item in ((data or {}).get("collection") or {}).get("items") or []:
+        if time.monotonic() > dl:
+            return None
+        href = item.get("href")
+        if not href:
+            continue
+        try:
+            coll = _get_json(href)
+        except Exception:                         # noqa: BLE001
+            continue
+        urls = ([str(u) for u in coll] if isinstance(coll, list)
+                else [str(l.get("href", "")) for l in coll.get("links") or []])
+        mp4s = [u.replace("http://", "https://")
+                for u in urls if u.lower().split("?")[0].endswith(".mp4")]
+        # smallest rendition first (NASA renditions run 50-600 MB — _grab's
+        # size cap filters the monsters), every rendition of every item
+        for pref in ("~mobile", "~small", "~medium", "~preview", "~orig"):
+            for u in [x for x in mp4s if pref in x]:
+                if time.monotonic() > dl:
+                    return None
+                path = _grab(u, workdir, query, "video", deadline=dl,
+                             provider="nasa")
+                if path:
+                    title = next((d.get("title")
+                                  for d in item.get("data") or []
+                                  if d.get("title")), "")
+                    return {"path": path, "kind": "video", "source": "NASA",
+                            "credit": str(title)[:80] or "NASA"}
+    return None
+
+
+# burned-in promo text: URLs, domains, @handles, ALLCAPS+number brands
+# ("HIGHERCALLING88.COM" was a real reject in production)
+_WM_RE = re.compile(r"(https?://\S+|www\.[a-z0-9.-]+\.[a-z]{2,}"
+                    r"|[a-z0-9-]{3,}\.(?:com|net|org|tv|io|co|me|xyz)"
+                    r"|@[a-z0-9_.]{3,}|\b[A-Z0-9]{5,}\d{1,3}\b)", re.I)
+
+
+def text_overlay_hit(path) -> bool:
+    """True when frames carry a static burned-in watermark (OCR).
+
+    Samples 3 frames and OCRs each (tesseract, psm 11). A watermark is
+    STATIC, so the same promo text in 2+ frames rejects the clip; one-off
+    garbage text differs frame to frame and passes. Returns False when
+    tesseract isn't installed — the gate silently skips, never blocks."""
+    exe = shutil.which("tesseract")
+    if not exe:
+        return False
+    try:
+        p = pathlib.Path(str(path))
+        td = p.parent / "_ocr"
+        if td.exists():
+            for old in td.glob("*.png"):
+                old.unlink()
+        td.mkdir(exist_ok=True)
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(p),
+             "-vf", "fps=1/2,scale=480:-2", "-frames:v", "3",
+             str(td / "f%d.png")],
+            capture_output=True, text=True, timeout=30, check=True)
+        frames = sorted(td.glob("*.png"))
+        hits = 0
+        for fr in frames:
+            r = subprocess.run([exe, str(fr), "stdout", "--psm", "11"],
+                               capture_output=True, text=True, timeout=30)
+            if _WM_RE.search(r.stdout or ""):
+                hits += 1
+        if hits >= 2 or (len(frames) <= 1 and hits == 1):
+            return True
+        return False
+    except Exception as e:                        # noqa: BLE001
+        print(f"media: watermark scan skipped ({str(e)[:80]})")
+        return False
+
+
 def find_video(query: str, workdir: pathlib.Path, _again: bool = True) -> dict | None:
     """First working free video provider. {"path","kind","source","credit"}.
 
@@ -483,7 +574,8 @@ def find_video(query: str, workdir: pathlib.Path, _again: bool = True) -> dict |
     clips are rejected and we fall through to the next provider."""
     query = str(query).strip() or "b-roll"
     workdir = pathlib.Path(workdir)
-    for fn in (_pexels_video, _pixabay_video, _commons_video, _archive_video):
+    for fn in (_pexels_video, _pixabay_video, _commons_video,
+               _nasa_video, _archive_video):
         if any(p in fn.__name__ for p in _DEAD):
             continue
         try:
@@ -503,6 +595,10 @@ def find_video(query: str, workdir: pathlib.Path, _again: bool = True) -> dict |
                 hit["start"] = off
                 print(f"media: skipping {off:.0f}s dark leader "
                       f"({hit['source']})")
+            if text_overlay_hit(hit["path"]):
+                print(f"media: {hit['source']} clip has burned-in promo "
+                      f"text — rejected ({query!r})")
+                continue
             return hit
     # second chance: same search with just the top keywords
     short = keywords(query, 2)

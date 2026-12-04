@@ -39,8 +39,8 @@ STALE_RENDER_S = 15 * 60
 HELP = (
     "🎬 *Video editor* — send me a video (any size), I'll come back with an "
     "edit plan.\n\n"
-    "• Reply to the plan in plain English to change it — as many rounds as "
-    "you like\n"
+    "• Reply in plain English to change it — as many rounds as you like, "
+    "even after a render (then tap ✅ to render the new version)\n"
     "• ✅ Render it → finished MP4 comes back here\n"
     "• 🗑 cancel → throw the session away\n\n"
     "Commands: /new  /status  /cancel  /help"
@@ -294,12 +294,16 @@ def handle_text(msg: dict, chat_id: int) -> None:
         tg.call("sendMessage", {"chat_id": chat_id,
                                 "text": "⏳ still rendering — hold on"})
         return
-    if sess["status"] in ("done", "cancelled"):
+    if sess["status"] == "cancelled":
         state.drop(state.session_path(chat_id))
         state.push("stale session cleared")
         tg.call("sendMessage", {"chat_id": chat_id,
                                 "text": "old session closed — send a new video 📹"})
         return
+    if sess["status"] == "done":
+        # keep the session alive: orders AFTER a render re-plan the video
+        # and re-enable the Render button (was: session dropped, orders lost)
+        sess["status"] = "awaiting"
 
     # → the edit loop
     sess.setdefault("instructions", []).append(text)
@@ -394,10 +398,7 @@ def handle_callback(q: dict, chat_id: int) -> None:
                                     "text": "⏳ already rendering"})
             return
         print("stale rendering state — resetting for retry")
-    if sess["status"] == "done":
-        tg.call("sendMessage", {"chat_id": chat_id,
-                                "text": "already rendered — /new for another video"})
-        return
+    # status "done" is allowed too: changed plan -> render the new version
 
     do_render(sess, chat_id)
 

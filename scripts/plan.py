@@ -87,7 +87,7 @@ Schema (all times are SOURCE seconds, floats):
  "captions":{"enabled":true,"all_caps":false,"color":"#FFD54A","words":0,
              "font":"GoogleFontFamily"} or null,
  "title":{"text":"<=30 chars","at":0.0,"dur":2.5} or null,
- "broll":[{"at":0.0,"dur":4.0,"prompt":"3-8 word REAL search phrase",
+ "broll":[{"at":0.0,"dur":6.0,"prompt":"3-8 word REAL search phrase",
            "type":"footage" or "page","url":"https://..."}],
  "statements":[{"at":0.0,"dur":5.0,"text":"<=24 words","source":"name",
                 "highlight":"2-5 words","url":"verbatim"}],
@@ -141,15 +141,20 @@ EDITING RULES (talking-head craft — these override your instincts):
   archival claims write an archival-style phrase ("1960s archive street").
   Prompt = literal 3-8 word search phrase made of spoken nouns. Light
   cadence: one shot per 20-45s; leave personal/emotional lines plain; each
-  shot 3-6s; never cover the hook or emotional peaks. If nothing real can
-  match, drop the shot — a smaller broll list beats filler.
+  shot 5-9s (6 typical) — shots must feel like they LAST, never 2-3s blips;
+  never cover the hook (first 4s) or emotional peaks, never cluster shots
+  within 8s of each other. If nothing real can match, drop the shot — a
+  smaller broll list beats filler.
 - statements: if a QUOTES list was provided, place 1-3 of them as on-screen
   cards reinforcing the spoken idea at non-hook moments (only if the quotes
   fit; else []). Keep wording EXACT, keep "source", and when the quote has a
   "url" pass it through VERBATIM (the renderer screenshots that exact page
   and zooms to the quote). Also add
   "highlight":"<2-5 exact words from the quote>" — the key phrase that
-  should pop in accent color on the card.
+  should pop in accent color on the card. NEVER invent a statement that is
+  not in the provided QUOTES list, never paraphrase the transcript into a
+  quote, and never write placeholder attributions like "Speaker", "Unknown"
+  or "Anonymous" — if no provided quote fits, return [].
 - format: DEFAULT "source" (match input dimensions). Only choose "9:16"
   (vertical, blurred padding) or "16:9" (landscape) when the user explicitly
   asks for that shape.
@@ -160,6 +165,16 @@ EDITING RULES (talking-head craft — these override your instincts):
   the title to the opening shot. All timestamps still come from the
   transcript — never invent times from visuals.
 - music: ambient at 0.10-0.20 volume unless the user says otherwise.
+- TASTE (professional editing craft — always on):
+  * The cold open (first ~4s) stays clean: no B-roll, no cards — the face
+    and the first line carry the hook.
+  * Captions must never open on pure filler ("okay", "so", "yeah", "um"):
+    cut it as an edge filler instead of captioning it.
+  * Change the picture on SEMANTIC beats (a new idea, a named thing, a
+    number, a comparison), never on a timer; when unsure, hold the shot.
+  * Prefer FEWER, LONGER, better-matched shots over many quick ones.
+  * One idea per shot/card. Personal or emotional lines get plain footage —
+    not everything needs graphics.
 - ALWAYS honor every explicit user instruction over these defaults.
 - The "why" fields and "summary" are shown to the user — write plain English.
 Return ONLY the JSON."""
@@ -548,7 +563,13 @@ def build_plan(transcript: dict, duration: float, instructions: list,
 
     raw = complete(SYSTEM, "\n\n".join(user), frames=frames, video=video,
                    temperature=0.4)
-    out = validate(_parse_json(raw), duration, words=words)
+    # "no cuts" style orders must survive validation's auto-silence fallback
+    no_cuts = any(re.search(r"\b(no|don'?t|without|never)\s+cuts?\b"
+                             r"|\bkeep\s+(all|every|the full)", str(i), re.I)
+                  for i in instructions)
+    out = validate(_parse_json(raw), duration, words=words,
+                   auto_cuts=not no_cuts)
+    out["statements"] = _snap_statements(out["statements"], quotes)
     if quotes and not out["statements"]:
         # STATEMENT AUTO-INJECTION: real sourced quotes exist but the
         # planner (a weak fallback, say) dropped them — place the best 1-2
@@ -556,6 +577,66 @@ def build_plan(transcript: dict, duration: float, instructions: list,
         _inject_statements(out, quotes, duration)
         print(f"statements auto-injected: {len(out['statements'])}")
     return out
+
+
+def _content_words(t) -> set:
+    stop = {"the", "a", "an", "of", "and", "or", "to", "in", "is", "it",
+            "that", "this", "with", "for", "on", "as", "are", "was", "be",
+            "by", "at", "from", "its", "his", "her", "their", "was", "were"}
+    return {w for w in re.findall(r"[a-z0-9']+", str(t).lower())
+            if len(w) > 2 and w not in stop}
+
+
+def _snap_statements(stmts: list, quotes: list) -> list:
+    """Drop invented 'statements' and snap real ones to the canonical quote.
+
+    A weak planner once turned a transcript line into a card attributed to
+    'Speaker' with no source. Anything that doesn't substantially match a
+    provided quote is discarded; matches are REPLACED with the quote
+    verbatim (text/source/url) so the canvas always shows a real, sourced
+    quote — never a text card built from the narration."""
+    if not stmts:
+        return stmts
+    kept = []
+    for s in stmts:
+        text = str(s.get("text", "")).strip()
+        if not text:
+            continue
+        if not quotes:
+            # no quote pool: only a statement with a real URL may show
+            if s.get("url"):
+                kept.append(s)
+            else:
+                print(f"plan: statement dropped (unsourced): {text[:60]!r}")
+            continue
+        sw = _content_words(text)
+        best, score = None, 0.0
+        for q in quotes:
+            qw = _content_words(q.get("text", ""))
+            if not sw or not qw:
+                continue
+            sc = len(sw & qw) / min(len(sw), len(qw))
+            if sc > score:
+                best, score = q, sc
+        if not best or score < 0.6:
+            print(f"plan: statement dropped (not in quote pool): "
+                  f"{text[:60]!r}")
+            continue
+        s2 = dict(s)
+        qtext = str(best.get("text", "")).strip()[:220]
+        if qtext:
+            s2["text"] = qtext
+        if best.get("source"):
+            s2["source"] = str(best["source"])[:60]
+        u = str(best.get("url", "")).strip()
+        if re.match(r"^https://(en\.(?:wikipedia|wikiquote)\.org|"
+                    r"[^/]*\.(?:gov|mil))/", u):
+            s2["url"] = u
+        hl = str(s2.get("highlight", "")).strip()
+        if hl and hl.lower() not in s2["text"].lower():
+            s2["highlight"] = ""
+        kept.append(s2)
+    return kept[:3]
 
 
 def _inject_statements(plan: dict, quotes: list, duration: float) -> None:
@@ -673,7 +754,36 @@ def guard_cuts(cuts: list, words: list, duration: float) -> list:
     return out
 
 
-def validate(plan: dict, duration: float, words: list = None) -> dict:
+def _auto_cuts(words: list, duration: float) -> list:
+    """Deterministic dead-air cuts from Whisper word timings.
+
+    Weak planners sometimes return zero cuts (or garbage that the safety
+    net drops) — then the video keeps every pause AND the opening filler
+    ends up captioned. Cut gaps >= 0.9s, keeping ~0.25s breath at each edge
+    (the skill's natural pace), never slicing a word."""
+    cuts = []
+    if not words or len(words) < 8:
+        return cuts
+    ws = sorted(({"s": float(w["s"]), "e": float(w["e"])} for w in words
+                 if "s" in w and "e" in w), key=lambda w: w["s"])
+    for a, b in zip(ws, ws[1:]):
+        gap = b["s"] - a["e"]
+        if gap < 0.9:
+            continue
+        s = max(0.0, a["e"] + 0.25)
+        e = min(duration, b["s"] - 0.25)
+        if e - s < 0.35:
+            continue
+        if cuts and s < cuts[-1]["end"] + 0.3:
+            cuts[-1]["end"] = round(e, 2)
+        else:
+            cuts.append({"start": round(s, 2), "end": round(e, 2),
+                         "why": "dead air"})
+    return cuts[:14]
+
+
+def validate(plan: dict, duration: float, words: list = None,
+             auto_cuts: bool = True) -> dict:
     """Clamp every field — the renderer only ever sees safe values.
 
     `words` (Whisper word timings) enables the CUT SAFETY NET: any cut that
@@ -726,6 +836,11 @@ def validate(plan: dict, duration: float, words: list = None) -> dict:
     out["cuts"] = merged[:14]
     if words:
         out["cuts"] = guard_cuts(out["cuts"], words, duration)
+        if auto_cuts and not out["cuts"]:
+            out["cuts"] = guard_cuts(_auto_cuts(words, duration), words,
+                                     duration)
+            if out["cuts"]:
+                print(f"plan: auto silence cuts: {len(out['cuts'])}")
 
     cap = plan.get("captions")
     if isinstance(cap, dict) and cap.get("enabled", True):
@@ -764,7 +879,10 @@ def validate(plan: dict, duration: float, words: list = None) -> dict:
         if btype != "page" and not str(b.get("prompt", "")).strip():
             continue
         at = _num(b.get("at"), 0, duration)
-        dur = _num(b.get("dur"), 2.0, 8.0, 4.0)
+        # longer shots (user: "b-rolls should last longer") — 5-10s, 6 default
+        dur = _num(b.get("dur"), 4.0, 10.0, 6.0)
+        if dur < 5.0:
+            dur = 6.0
         if at + dur > duration:
             at = max(0, duration - dur)
         item = {"at": round(at, 2), "dur": round(dur, 2),
@@ -775,6 +893,16 @@ def validate(plan: dict, duration: float, words: list = None) -> dict:
         out["broll"].append(item)
         if len(out["broll"]) >= 8:
             break
+
+    # PLACEMENT REPAIR: weak planners hand back fractional timestamps or
+    # cluster every shot in the first second (seen: 0.09 / 0.58 / 1.06).
+    # Sort, hold the hook (first 3s), and space shots so each can breathe.
+    out["broll"].sort(key=lambda x: x["at"])
+    cursor = 0.0
+    for item in out["broll"]:
+        hi = max(3.0, duration - item["dur"] - 0.5)
+        item["at"] = round(min(max(item["at"], cursor, 3.0), hi), 2)
+        cursor = item["at"] + item["dur"] + 3.0
 
     for s in plan.get("statements") or []:
         if not isinstance(s, dict) or not str(s.get("text", "")).strip():

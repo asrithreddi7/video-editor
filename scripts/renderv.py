@@ -551,9 +551,19 @@ def render(source: str, plan: dict, words: list, out_path: str,
                      f"t=fill:enable='between(t,{s0:.3f},{s1:.3f})'[dw{j}]")
         cur = f"[dw{j}]"
 
-    # ── PiP box: rounded corners, source footage, top-right ─────────────────
+    # ── PiP box: rounded corners, source footage, BOTTOM-right corner
+    # (the user's standing order), lifted clear of the caption zone so it
+    # never covers subtitles ─────────────────────────────────────────────────
     if windows:
         m = max(8, TW // 40)
+        vertical = TH >= TW * 1.2
+        if ass_path:
+            # keep in sync with captions.py metrics (MarginV + one line)
+            base = round(min(TW, TH) * (0.078 if vertical else 0.070))
+            margin_v = round(TH * (0.155 if vertical else 0.11))
+            clear = m + margin_v + round(base * 1.25)
+        else:
+            clear = m
         pw = int(TW * (0.40 if TH > TW else 0.30))
         pw -= pw % 2
         ph = int(round(pw * TH / TW / 2) * 2)
@@ -563,7 +573,7 @@ def render(source: str, plan: dict, words: list, out_path: str,
             parts.append(
                 f"[pp{k}]scale={pw}:{ph},format=yuva420p,"
                 f"geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='{alpha}'[pip{k}]")
-            parts.append(f"{cur}[pip{k}]overlay=W-w-{m}:{m}:format=auto:"
+            parts.append(f"{cur}[pip{k}]overlay=W-w-{m}:H-h-{clear}:format=auto:"
                          f"enable='between(t,{so:.3f},{eo:.3f})'[ps{k}]")
             cur = f"[ps{k}]"
 
