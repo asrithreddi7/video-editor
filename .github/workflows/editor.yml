@@ -67,9 +67,19 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - name: Install transcription deps
+      - name: Install transcription deps + ffmpeg
         if: steps.chk.outputs.ready == 'true'
-        run: pip install -q -r requirements.txt
+        run: |
+          # runner images no longer ship ffmpeg/ffprobe (probe + render need
+          # both, and libass for burned captions — the apt build has it)
+          if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then
+            echo "::notice::installing ffmpeg (not on runner image)"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -1
+          ffprobe -version | head -1
+          pip install -q -r requirements.txt
 
       - name: Cache Whisper model (~480 MB)
         if: steps.chk.outputs.ready == 'true'
