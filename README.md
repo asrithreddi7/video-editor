@@ -26,11 +26,11 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
 | **Engine** (this repo) | GitHub Actions polls the bot every 5 min. Public repo = **unlimited free minutes** | $0 |
 | **Local Bot API server** | Telegram's own server, built once and cached on the runner — removes the cloud 20 MB cap (2 GB in, 2 GB out) | $0 |
 | **Whisper** (`faster-whisper`, small/int8) | local CPU transcription with word timings | $0 |
-| **Planner** (chain, first hit wins) | **Gemini** `gemini-3.6-flash` — **watches the actual video file** (Files API) → **OpenRouter** free video/image models → **Groq** `openai/gpt-oss-120b` → **GitHub Models** `gpt-4o-mini` (your PAT — GitHub's free inference tokens) → pollinations `gpt-oss-20b` (keyless). Calls **rotate through the whole ring**, so one provider's quota never blocks a plan; `*_API_KEYS` comma-separated stacks free rate limits | $0 |
+| **Planner** (chain, first hit wins) | **Gemini** `gemini-3.6-flash` — **watches the actual video file** (Files API) → **OpenRouter** free video/image models → **Groq** `openai/gpt-oss-120b` → **GitHub Models** `gpt-4o-mini` (your PAT — GitHub's free inference tokens) → **Cloudflare Workers AI** (free 10k neurons/day reserve, vision included) → pollinations `gpt-oss-20b` (keyless). Calls **rotate through the whole ring**, so one provider's quota never blocks a plan; `*_API_KEYS` comma-separated stacks free rate limits | $0 |
 | **Vision** | 8 keyframes ride along for every vision-capable provider; the video itself goes to Gemini when ≤300 MB | $0 |
-| **B-roll footage** | REAL stock **video clips + photos** fetched free from Pexels, Pixabay, Wikimedia Commons, Internet Archive, Openverse, NASA — **no AI-generated imagery ever**; a shot with no real source simply stays plain footage | $0 |
+| **B-roll footage** | REAL stock **video clips + photos** fetched free from Pexels, Pixabay, Wikimedia Commons, Internet Archive, Openverse, NASA — **no AI-generated imagery ever**; a shot with no real source simply stays plain footage. Every hit passes a **quality gate**: dark/blank clips are rejected (dark leaders are skipped instead), results are ranked by how well they match the narration (no more unrelated archive footage), paused `401` keys are auto-disabled for the run, and long queries get a shorter second search | $0 |
 | **Page shots** | facts get a **screenshot of the real page** (Wikipedia / *.gov — allowlisted), headless Chrome, cropped to frame; your video shrinks into a **rounded box in the top-right corner** playing over it | $0 |
-| **Statements** | sourced quote cards pulled from Wikiquote / Wikipedia, key phrase highlighted; if real quotes exist but the planner drops them, they're **auto-injected** at non-hook beats | $0 |
+| **Statements** | sourced quotes pulled from Wikiquote / Wikipedia, key phrase highlighted. Each quote carries its **real source URL** — the render screenshots that exact page and **zooms to the quote itself** (Chrome text-fragment detection; full page + pulled-out quote as the fallback). If quotes exist but the planner drops them, they're **auto-injected** at non-hook beats. Topic gate: quotes unrelated to your transcript never reach the card | $0 |
 | **Render** | one ffmpeg graph: cuts → blurred-fill 9:16 / 16:9 canvas → B-roll & page overlays → rounded PiP → burned captions/title/statements → ducked music | $0 |
 
 **Controls in the chat:** tap `3w…7w / ✨AI` for words-per-caption, `9:16 / 16:9 / orig`
@@ -40,6 +40,8 @@ render time; any `#RRGGBB` hex works for caption color.
 
 **Safety nets:** a **cut-vs-transcript check** drops/shrinks any cut that would
 delete unique spoken words, and caption timing never double-draws rows.
+Output stays in your video's **original shape by default** (tap `9:16`/`16:9`
+to change it) and **title cards are off** unless you ask for one.
 
 **Privacy:** this repo is public *code only*. Your videos are never stored —
 only Telegram `file_id`s, re-downloaded at render time. Transcripts, plans
@@ -62,6 +64,7 @@ return to *awaiting* with the reason — one tap retries.
 | `GEMINI_API_KEYS` | no (**video AI**) | [aistudio.google.com](https://aistudio.google.com) → Get API key. Comma-separate keys from several Google accounts — Gemini quotas are per-project, so more keys = more RPM | 
 | `OPENROUTER_API_KEYS` | no (video AI) | [openrouter.ai/keys](https://openrouter.ai/keys) — free, several keys rotate |
 | `GROQ_API_KEYS` | no (vision) | [console.groq.com](https://console.groq.com) — free, no card |
+| `CLOUDFLARE_AI_KEYS` | no (reserve) | [dash.cloudflare.com](https://dash.cloudflare.com) → Workers & Pages → API token, format `account_id:api_token` — free 10k neurons/day |
 | `PEXELS_API_KEY` | no (stock video) | [pexels.com/api](https://www.pexels.com/api/) — free |
 | `PIXABAY_API_KEY` | no (stock video) | [pixabay.com/api/docs](https://pixabay.com/api/docs/) — free |
 
@@ -77,12 +80,14 @@ Until the three Telegram secrets exist the workflow idles politely
 .editor.yml        cron */5 + manual dispatch, caches pip/model/bot-server
 scripts/editor.py  orchestrator: updates → ingest / plan / instructions / render
 scripts/plan.py    provider ring (Gemini video → OpenRouter → Groq →
-                   GitHub Models → pollinations) + transcript + quotes →
-                   validated JSON plan, with the cut safety net
+                   GitHub Models → Cloudflare → pollinations) + transcript
+                   + quotes → validated JSON plan, with the cut safety net
+                   and title/format defaults
 scripts/media.py   free B-roll: stock video/photo/quote fetchers (Pexels,
                    Pixabay, Wikimedia, Internet Archive, Openverse, NASA,
-                   Wikiquote) + headless-Chrome page screenshots — no-key
-                   sources work out of the box
+                   Wikiquote) + headless-Chrome page screenshots & quote
+                   zoom-detection, with dark/blank/off-topic quality gates —
+                   no-key sources work out of the box
 scripts/renderv.py cuts + canvas format + B-roll/PiP overlays + ASS
                    captions/statements + music
 scripts/tg.py      thin Bot API client (cloud or local server)

@@ -27,6 +27,7 @@ import pathlib
 import re
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
@@ -145,7 +146,7 @@ def _fetch_media(url: str, tmp: pathlib.Path, expect: str,
 
 
 def _grab(url: str, workdir: pathlib.Path, query: str, expect: str,
-          deadline: float = None) -> str:
+          deadline: float = None, provider: str = "") -> str:
     """Download url into workdir as broll_<slug>_<n>.<ext>. Path or None."""
     try:
         workdir.mkdir(parents=True, exist_ok=True)
@@ -161,6 +162,8 @@ def _grab(url: str, workdir: pathlib.Path, query: str, expect: str,
         return str(dest)
     except Exception as e:                       # noqa: BLE001 — never raise
         print(f"media: download failed ({expect}) {str(e)[:160]}")
+        if provider:
+            _maybe_dead(provider, e)
         try:
             if "tmp" in locals():
                 tmp.unlink()
@@ -187,6 +190,79 @@ def _parse_length(val) -> float:
         return float(s)
     except ValueError:
         return None
+
+
+# --------------------------------------------------------------------------
+# visibility & relevance gates (no more black-screen or off-topic b-roll)
+# --------------------------------------------------------------------------
+
+_DEAD = set()          # providers disabled for this run (401/403 etc.)
+
+
+def _maybe_dead(name: str, err) -> None:
+    """A 401/403 from a keyed provider means the key is paused — stop
+    spending the provider budget on it for the rest of this run."""
+    if isinstance(err, urllib.error.HTTPError) and err.code in (401, 403):
+        _DEAD.add(name)
+        print(f"media: {name} disabled for this run (HTTP {err.code})")
+
+
+def brightness_profile(path, cap_s: int = 40) -> list:
+    """YAVG luminance for each of the first seconds (ffmpeg signalstats)."""
+    try:
+        p = subprocess.run(
+            ["ffmpeg", "-v", "error", "-t", str(cap_s), "-i", str(path),
+             "-vf", "fps=1,signalstats,metadata=print:file=-",
+             "-f", "null", "-"], capture_output=True, text=True, timeout=90)
+    except Exception:  # noqa: BLE001 — advisory only
+        return []
+    return [float(v) for v in re.findall(r"YAVG=([0-9.]+)",
+                                         (p.stdout or "") + (p.stderr or ""))]
+
+
+def visible_offset(vals: list):
+    """First second that is clearly visible (2 consecutive lit samples).
+
+    Returns seconds to start from, or None when the whole profile is dark —
+    a black/leader-heavy clip must never reach the timeline (that is exactly
+    how a b-roll window became a blank screen)."""
+    for i in range(len(vals) - 1):
+        if vals[i] > 45 and vals[i + 1] > 45:
+            return float(i)
+    return None
+
+
+def image_is_blank(path) -> bool:
+    """True for near-black or flat/placeholder stills."""
+    try:
+        p = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "1",
+             "-vf", "signalstats,metadata=print:file=-", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=30)
+    except Exception:  # noqa: BLE001
+        return False
+    txt = (p.stdout or "") + (p.stderr or "")
+
+    def g(k):
+        m = re.search(k + r"=([0-9.]+)", txt)
+        return float(m.group(1)) if m else None
+
+    avg, lo, hi = g("YAVG"), g("YMIN"), g("YMAX")
+    if avg is None:
+        return False
+    if avg < 15:
+        return True                                   # near-black
+    if lo is not None and hi is not None and hi - lo < 12:
+        return True                                   # flat gray/white junk
+    return False
+
+
+def relevance(query: str, *texts) -> int:
+    """Query keywords that appear in the candidate's metadata (>=4 letters)."""
+    words = {w for w in re.findall(r"[a-z]{4,}", str(query).lower())
+             if w not in _STOPWORDS}
+    blob = " ".join(str(t or "") for t in texts).lower()
+    return sum(1 for w in words if w in blob)
 
 
 # --------------------------------------------------------------------------
@@ -233,13 +309,18 @@ def keywords(text: str, n: int = 3) -> str:
 
 def _pexels_video(query: str, workdir: pathlib.Path):
     key = os.environ.get("PEXELS_API_KEY", "").strip()
-    if not key:
-        print("media: skip Pexels video (PEXELS_API_KEY not set)")
+    if not key or "pexels" in _DEAD:
+        if not key:
+            print("media: skip Pexels video (PEXELS_API_KEY not set)")
         return None
     dl = _deadline()
     url = ("https://api.pexels.com/videos/search?per_page=6"
            "&orientation=portrait&query=" + urllib.parse.quote(query))
-    data = _get_json(url, headers={"Authorization": key})
+    try:
+        data = _get_json(url, headers={"Authorization": key})
+    except Exception as e:                        # noqa: BLE001
+        _maybe_dead("pexels", e)
+        raise
     cands = []
     for v in (data or {}).get("videos") or []:
         who = ((v.get("user") or {}).get("name")) or "Pexels"
@@ -254,7 +335,8 @@ def _pexels_video(query: str, workdir: pathlib.Path):
     for who, f in mp4[:MAX_TRIES]:
         if time.monotonic() > dl:
             break
-        path = _grab(f["link"], workdir, query, "video", deadline=dl)
+        path = _grab(f["link"], workdir, query, "video", deadline=dl,
+                     provider="pexels")
         if path:
             return {"path": path, "kind": "video", "source": "Pexels",
                     "credit": f"{who} / Pexels"}
@@ -263,13 +345,18 @@ def _pexels_video(query: str, workdir: pathlib.Path):
 
 def _pixabay_video(query: str, workdir: pathlib.Path):
     key = os.environ.get("PIXABAY_API_KEY", "").strip()
-    if not key:
-        print("media: skip Pixabay video (PIXABAY_API_KEY not set)")
+    if not key or "pixabay" in _DEAD:
+        if not key:
+            print("media: skip Pixabay video (PIXABAY_API_KEY not set)")
         return None
     dl = _deadline()
     url = ("https://pixabay.com/api/videos/?per_page=6&q="
            + urllib.parse.quote(query) + "&key=" + urllib.parse.quote(key))
-    data = _get_json(url)
+    try:
+        data = _get_json(url)
+    except Exception as e:                        # noqa: BLE001
+        _maybe_dead("pixabay", e)
+        raise
     tries = 0
     for hit in (data or {}).get("hits") or []:
         who = hit.get("user") or "Pixabay"
@@ -281,7 +368,8 @@ def _pixabay_video(query: str, workdir: pathlib.Path):
             if time.monotonic() > dl:
                 return None
             tries += 1
-            path = _grab(u, workdir, query, "video", deadline=dl)
+            path = _grab(u, workdir, query, "video", deadline=dl,
+                         provider="pixabay")
             if path:
                 return {"path": path, "kind": "video", "source": "Pixabay",
                         "credit": f"{who} / Pixabay"}
@@ -348,6 +436,15 @@ def _archive_video(query: str, workdir: pathlib.Path):
         except Exception as e:                    # noqa: BLE001 — skip id
             print(f"media: archive metadata {ident} failed: {str(e)[:100]}")
             continue
+        # SEMANTIC GATE: the item's own metadata must mention the query —
+        # this is how "Silicon Valley corporate office" stopped matching a
+        # Berkeley rent-board meeting recording.
+        md = (meta or {}).get("metadata") or meta or {}
+        if relevance(query, md.get("title"), md.get("subject"),
+                     md.get("description")) == 0:
+            print(f"media: archive off-topic, skipped: "
+                  f"{str(md.get('title'))[:70]!r}")
+            continue
         cands = []
         for f in (meta or {}).get("files") or []:
             name = f.get("name") or ""
@@ -378,18 +475,41 @@ def _archive_video(query: str, workdir: pathlib.Path):
     return None
 
 
-def find_video(query: str, workdir: pathlib.Path) -> dict | None:
-    """First working free video provider. {"path","kind","source","credit"}."""
+def find_video(query: str, workdir: pathlib.Path, _again: bool = True) -> dict | None:
+    """First working free video provider. {"path","kind","source","credit"}.
+
+    Every hit passes a VISIBILITY GATE: the clip's opening must be lit —
+    dark leaders are skipped (start offset recorded in "start"), fully dark
+    clips are rejected and we fall through to the next provider."""
     query = str(query).strip() or "b-roll"
     workdir = pathlib.Path(workdir)
     for fn in (_pexels_video, _pixabay_video, _commons_video, _archive_video):
+        if any(p in fn.__name__ for p in _DEAD):
+            continue
         try:
             hit = fn(query, workdir)
         except Exception as e:                    # noqa: BLE001 — fall through
+            _maybe_dead(fn.__name__.lstrip("_").split("_")[0], e)
             print(f"media: {fn.__name__} failed: {str(e)[:160]}")
             hit = None
         if hit:
+            vals = brightness_profile(hit["path"])
+            off = visible_offset(vals)
+            if vals and off is None:
+                print(f"media: {hit['source']} clip too dark — rejected "
+                      f"({query!r})")
+                continue
+            if off:
+                hit["start"] = off
+                print(f"media: skipping {off:.0f}s dark leader "
+                      f"({hit['source']})")
             return hit
+    # second chance: same search with just the top keywords
+    short = keywords(query, 2)
+    if _again and len(query.split()) > 3 and short \
+            and short.lower() != query.lower():
+        print(f"media: retry video search with {short!r}")
+        return find_video(short, workdir, _again=False)
     print(f"media: no video found for {query!r}")
     return None
 
@@ -400,13 +520,18 @@ def find_video(query: str, workdir: pathlib.Path) -> dict | None:
 
 def _pexels_image(query: str, workdir: pathlib.Path):
     key = os.environ.get("PEXELS_API_KEY", "").strip()
-    if not key:
-        print("media: skip Pexels image (PEXELS_API_KEY not set)")
+    if not key or "pexels" in _DEAD:
+        if not key:
+            print("media: skip Pexels image (PEXELS_API_KEY not set)")
         return None
     dl = _deadline()
     url = ("https://api.pexels.com/v1/search?per_page=6"
            "&orientation=portrait&query=" + urllib.parse.quote(query))
-    data = _get_json(url, headers={"Authorization": key})
+    try:
+        data = _get_json(url, headers={"Authorization": key})
+    except Exception as e:                        # noqa: BLE001
+        _maybe_dead("pexels", e)
+        raise
     tries = 0
     for p in (data or {}).get("photos") or []:
         who = p.get("photographer") or "Pexels"
@@ -418,7 +543,8 @@ def _pexels_image(query: str, workdir: pathlib.Path):
             if time.monotonic() > dl:
                 return None
             tries += 1
-            path = _grab(u, workdir, query, "image", deadline=dl)
+            path = _grab(u, workdir, query, "image", deadline=dl,
+                         provider="pexels")
             if path:
                 return {"path": path, "kind": "image", "source": "Pexels",
                         "credit": f"{who} / Pexels"}
@@ -429,14 +555,19 @@ def _pexels_image(query: str, workdir: pathlib.Path):
 
 def _pixabay_image(query: str, workdir: pathlib.Path):
     key = os.environ.get("PIXABAY_API_KEY", "").strip()
-    if not key:
-        print("media: skip Pixabay image (PIXABAY_API_KEY not set)")
+    if not key or "pixabay" in _DEAD:
+        if not key:
+            print("media: skip Pixabay image (PIXABAY_API_KEY not set)")
         return None
     dl = _deadline()
     url = ("https://pixabay.com/api/?image_type=photo&orientation=vertical"
            "&per_page=6&q=" + urllib.parse.quote(query)
            + "&key=" + urllib.parse.quote(key))
-    data = _get_json(url)
+    try:
+        data = _get_json(url)
+    except Exception as e:                        # noqa: BLE001
+        _maybe_dead("pixabay", e)
+        raise
     tries = 0
     for hit in (data or {}).get("hits") or []:
         u = hit.get("largeImageURL")
@@ -445,7 +576,8 @@ def _pixabay_image(query: str, workdir: pathlib.Path):
         if time.monotonic() > dl:
             return None
         tries += 1
-        path = _grab(u, workdir, query, "image", deadline=dl)
+        path = _grab(u, workdir, query, "image", deadline=dl,
+                     provider="pixabay")
         if path:
             who = hit.get("user") or "Pixabay"
             return {"path": path, "kind": "image", "source": "Pixabay",
@@ -529,19 +661,34 @@ def _nasa_image(query: str, workdir: pathlib.Path):
     return None
 
 
-def find_image(query: str, workdir: pathlib.Path) -> dict | None:
-    """First working free image provider. {"path","kind","source","credit"}."""
+def find_image(query: str, workdir: pathlib.Path, _again: bool = True) -> dict | None:
+    """First working free image provider. {"path","kind","source","credit"}.
+
+    Hits pass a BLANKNESS GATE (flat white/gray placeholder junk is rejected
+    and the next provider gets a turn)."""
     query = str(query).strip() or "b-roll"
     workdir = pathlib.Path(workdir)
     for fn in (_pexels_image, _pixabay_image, _commons_image,
                _openverse_image, _nasa_image):
+        if any(p in fn.__name__ for p in _DEAD):
+            continue
         try:
             hit = fn(query, workdir)
         except Exception as e:                    # noqa: BLE001 — fall through
+            _maybe_dead(fn.__name__.lstrip("_").split("_")[0], e)
             print(f"media: {fn.__name__} failed: {str(e)[:160]}")
             hit = None
         if hit:
+            if image_is_blank(hit["path"]):
+                print(f"media: blank/flat image from {hit['source']} "
+                      f"— rejected ({query!r})")
+                continue
             return hit
+    short = keywords(query, 2)
+    if _again and len(query.split()) > 3 and short \
+            and short.lower() != query.lower():
+        print(f"media: retry image search with {short!r}")
+        return find_image(short, workdir, _again=False)
     print(f"media: no image found for {query!r}")
     return None
 
@@ -652,7 +799,10 @@ def _wikiquote_statements(query: str, limit: int) -> list:
         if key in seen:
             continue
         seen.add(key)
-        out.append({"text": _clamp180(text), "source": title})
+        # real page URL -> the renderer can screenshot the quote in place
+        page = urllib.parse.quote(title.replace(" ", "_"), safe="_")
+        out.append({"text": _clamp180(text), "source": title,
+                    "url": f"https://en.wikiquote.org/wiki/{page}"})
         if len(out) >= limit:
             break
     return out
@@ -669,11 +819,13 @@ def _wiki_summary(title: str) -> str:
 
 def _wikipedia_statements(query: str, limit: int) -> list:
     """Fallback: 1-2 whole sentences of a Wikipedia summary, source Wikipedia."""
-    extract = ""
+    extract, page_title = "", ""
     kw = keywords(query, 1)
     if kw:
         try:
             extract = _wiki_summary(kw.capitalize())
+            if extract:
+                page_title = kw.capitalize()
         except Exception as e:                    # noqa: BLE001
             print(f"media: wikipedia summary failed: {str(e)[:100]}")
     if len(extract) < 60:
@@ -694,6 +846,7 @@ def _wikipedia_statements(query: str, limit: int) -> list:
                 continue
             if len(cand) >= 60:
                 extract = cand
+                page_title = h["title"]
                 break
     if len(extract) < 60:
         return []
@@ -706,20 +859,37 @@ def _wikipedia_statements(query: str, limit: int) -> list:
                 break
     if not out and 60 <= len(extract) <= 200:
         out.append(_clamp180(extract))
-    return [{"text": t, "source": "Wikipedia"} for t in out[:max(1, limit)]]
+    url = ("https://en.wikipedia.org/wiki/"
+           + urllib.parse.quote(page_title.replace(" ", "_"), safe="_")) \
+        if page_title else ""
+    recs = []
+    for t in out[:max(1, limit)]:
+        rec = {"text": t, "source": "Wikipedia"}
+        if url:
+            rec["url"] = url
+        recs.append(rec)
+    return recs
 
 
 def find_statements(query: str, limit: int = 6) -> list:
-    """Quote statements: Wikiquote first, Wikipedia fills the gaps."""
+    """Quote statements: Wikiquote first, Wikipedia fills the gaps.
+
+    TOPICALITY GATE: a quote must share at least one keyword with the
+    transcript keywords — this is how unrelated quotes from a random show
+    (a dark-web video quoting a TV sitcom) stop reaching the card."""
     limit = max(1, min(int(limit), 20))
     out, seen = [], set()
 
     def add(items):
         for it in items:
             key = it["text"].strip().lower()
-            if key and key not in seen:
-                seen.add(key)
-                out.append(it)
+            if not key or key in seen:
+                continue
+            if relevance(query, it.get("text"), it.get("source")) == 0:
+                print(f"media: off-topic quote skipped: {key[:60]!r}")
+                continue
+            seen.add(key)
+            out.append(it)
 
     try:
         add(_wikiquote_statements(query, limit))
@@ -737,7 +907,7 @@ def find_statements(query: str, limit: int = 6) -> list:
 # page screenshots (real public pages — never AI imagery)
 # --------------------------------------------------------------------------
 
-_PAGE_HOSTS = ("en.wikipedia.org", ".gov", ".mil")
+_PAGE_HOSTS = ("en.wikipedia.org", "en.wikiquote.org", ".gov", ".mil")
 
 _CHROME_CANDIDATES = (
     "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
@@ -802,6 +972,54 @@ def screenshot_page(url: str, workdir: pathlib.Path,
             pass
         return None
     return str(out)
+
+
+def _crop_central(png: str, workdir: pathlib.Path) -> str | None:
+    """Crop a generous window around the middle of the shot (text-fragment
+    matches are scrolled into the centre of the viewport)."""
+    out = workdir / ("zoom_" + pathlib.Path(png).name)
+    vf = "crop=iw*0.78:ih*0.56:iw*0.11:ih*0.22"
+    try:
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(png),
+                        "-vf", vf, str(out)], capture_output=True, timeout=40)
+    except Exception:  # noqa: BLE001
+        return None
+    return str(out) if out.exists() and out.stat().st_size > 5000 else None
+
+
+def screenshot_quote(url: str, text: str, workdir: pathlib.Path,
+                     w: int, h: int):
+    """Screenshot of the real page with the QUOTE ZOOMED when detectable.
+
+    Chrome Text Fragments (`#:~:text=...`) scroll to and highlight the exact
+    phrase. We screenshot twice — fragment vs plain — and compare bytes:
+      * differ  -> the quote was found: crop the zoomed band (highlighted)
+      * identical -> no match: caller falls back to full page + text card
+    Returns {"path", "zoomed"} or None.
+    """
+    frag = re.sub(r"\s+", " ", str(text or "")).strip().strip("\"'”“")
+    if not frag or not _allowed_page(url):
+        return None
+    frag = frag[:90]
+    hl_url = url + "#:~:text=" + urllib.parse.quote(frag)
+    hl = screenshot_page(hl_url, workdir / "frag", w, h)
+    plain = screenshot_page(url, workdir / "plain", w, h)
+    if not hl and not plain:
+        return None
+    if hl and plain:
+        try:
+            same = (pathlib.Path(hl).read_bytes() ==
+                    pathlib.Path(plain).read_bytes())
+        except OSError:
+            same = True
+        if same:
+            print(f"media: quote not located on page — full-page fallback")
+            return {"path": plain, "zoomed": False}
+        crop = _crop_central(hl, workdir)
+        print(f"media: quote located — zoomed crop "
+              f"({pathlib.Path(crop or hl).name})")
+        return {"path": crop or hl, "zoomed": True}
+    return {"path": hl or plain, "zoomed": False}
 
 
 # --------------------------------------------------------------------------

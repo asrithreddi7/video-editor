@@ -57,6 +57,18 @@ GROQ_VISION_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 # GitHub Models (models.github.ai) — free inference on the Actions PAT: the
 # "free tokens" everyone quotes. Text+vision, rate-limited per account.
 GH_MODELS_URL = "https://models.github.ai/inference/chat/completions"
+# Cloudflare Workers AI — free 10,000 neurons/day reserve (6th ring member).
+# CLOUDFLARE_AI_KEYS = "account_id:api_token" (comma-separate to stack).
+CF_URL = "https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{model}"
+CF_KEYS = [k.strip() for k in
+           os.environ.get("CLOUDFLARE_AI_KEYS", "").split(",") if k.strip()]
+CF_TEXT_MODELS = [m for m in re.split(r"[,\s]+", os.environ.get(
+    "CF_MODELS",
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast,"
+    "@cf/openai/gpt-oss-120b,"
+    "@cf/meta/llama-3.1-8b-instruct")) if m]
+CF_VISION_MODEL = os.environ.get("CF_VISION_MODEL",
+                                 "@cf/meta/llama-3.2-11b-vision-instruct")
 GH_MODELS_TOKEN = os.environ.get("GH_MODELS_TOKEN",
                                  os.environ.get("GITHUB_TOKEN", ""))
 GH_MODELS_MODEL = os.environ.get("GH_MODELS_MODEL", "openai/gpt-4o-mini")
@@ -76,7 +88,7 @@ Schema (all times are SOURCE seconds, floats):
  "broll":[{"at":0.0,"dur":4.0,"prompt":"3-8 word REAL search phrase",
            "type":"footage" or "page","url":"https://..."}],
  "statements":[{"at":0.0,"dur":5.0,"text":"<=24 words","source":"name",
-                "highlight":"2-5 words"}],
+                "highlight":"2-5 words","url":"verbatim"}],
  "music":{"track":"ambient" or "none","volume":0.15},
  "format":"source" or "9:16" or "16:9"}
 
@@ -108,8 +120,9 @@ EDITING RULES (talking-head craft — these override your instincts):
   for this footage (default 0 unless the user said otherwise). "font" is a
   Google Fonts family name (e.g. "Anton", "Bebas Neue", "Montserrat") when
   the user names one — otherwise omit it.
-- title: a punchy <=30-char title card at a natural opening beat (usually
-  at:0-3s, dur 2.0-3.5s), or null if the user asked for none.
+- title: DEFAULT null — do NOT add a title card unless the user explicitly
+  asked for one. When they do: <=30 chars at a natural opening beat
+  (at:0-3s, dur 2.0-3.5s).
 - b-roll: the shot must be a LITERAL visualization of the words spoken at
   that timestamp — narration says "car" -> show cars; names a place,
   person, object or process -> show exactly that. Search phrases must reuse
@@ -130,12 +143,14 @@ EDITING RULES (talking-head craft — these override your instincts):
   match, drop the shot — a smaller broll list beats filler.
 - statements: if a QUOTES list was provided, place 1-3 of them as on-screen
   cards reinforcing the spoken idea at non-hook moments (only if the quotes
-  fit; else []). Keep wording EXACT and keep "source". Also add
+  fit; else []). Keep wording EXACT, keep "source", and when the quote has a
+  "url" pass it through VERBATIM (the renderer screenshots that exact page
+  and zooms to the quote). Also add
   "highlight":"<2-5 exact words from the quote>" — the key phrase that
   should pop in accent color on the card.
-- format: "source" (match input dimensions), "9:16" (vertical, blurred
-  padding) or "16:9" (landscape) — pick "9:16" for horizontal footage meant
-  for Shorts unless the user says otherwise.
+- format: DEFAULT "source" (match input dimensions). Only choose "9:16"
+  (vertical, blurred padding) or "16:9" (landscape) when the user explicitly
+  asks for that shape.
 - FRAMES/VIDEO: you may receive evenly spaced stills, or the actual video
   file. Use them to (a) place b-roll where the picture is static or
   repetitive, (b) pick stock-search phrases matching the real location and
@@ -415,6 +430,49 @@ def _pollinations(system, text, temperature) -> str:
     return data["choices"][0]["message"]["content"]
 
 
+# ── 6. Cloudflare Workers AI: free 10k neurons/day reserve ──────────────────
+def _cf(system, text, frames, temperature) -> str:
+    """Workers AI REST: POST /accounts/{acct}/ai/run/{model}.
+
+    The one key in CLOUDFLARE_AI_KEYS is tried with each model in turn;
+    vision keyframes go to the vision model when present (frames ride along
+    only if a vision model exists — text-only models ignore them)."""
+    if not CF_KEYS:
+        raise RuntimeError("CLOUDFLARE_AI_KEYS not set")
+    models = ([CF_VISION_MODEL] if frames else []) + [
+        m for m in CF_TEXT_MODELS if not frames or m != CF_VISION_MODEL]
+    last = None
+    for key in CF_KEYS:
+        acct, sep, tok = key.partition(":")
+        if not (sep and acct and tok):
+            continue
+        for model in models:
+            if frames and model == CF_VISION_MODEL:
+                content = ([{"type": "text", "text": text}] +
+                           [{"type": "image_url",
+                             "image_url": {"url": "data:image/jpeg;base64," + b}}
+                            for b in frames[:6]])
+            else:
+                content = text
+            try:
+                data = _post(CF_URL.format(acct=acct, model=model),
+                             {"messages": [
+                                 {"role": "system", "content": system},
+                                 {"role": "user", "content": content}],
+                              "temperature": temperature,
+                              "max_tokens": 4096},
+                             headers={"Authorization": f"Bearer {tok}"},
+                             timeout=180)
+                out = (((data or {}).get("result") or {}).get("response")
+                       or "")
+                if str(out).strip():
+                    return str(out)
+                last = RuntimeError("empty response")
+            except Exception as e:  # noqa: BLE001 — next model/key
+                last = e
+    raise last or RuntimeError("cloudflare unusable")
+
+
 def complete(system, text, frames=None, video=None, temperature=0.4) -> str:
     """Provider chain with SHARED LOAD: every provider with keys is in the
     ring; the starting point rotates per call so no single quota absorbs
@@ -425,6 +483,7 @@ def complete(system, text, frames=None, video=None, temperature=0.4) -> str:
         ("openrouter", lambda: _openrouter(system, text, frames, temperature)),
         ("groq", lambda: _groq(system, text, frames, temperature)),
         ("github", lambda: _ghmodels(system, text, frames, temperature)),
+        ("cloudflare", lambda: _cf(system, text, frames, temperature)),
         ("pollinations", lambda: _pollinations(system, text, temperature)),
     ]
     # rotate starting index: 1 call to each in turn -> quotas deplete evenly
@@ -446,7 +505,7 @@ def complete(system, text, frames=None, video=None, temperature=0.4) -> str:
     raise RuntimeError("all planners failed: " + " | ".join(tried))
 
 
-complete._rr = int(time.time()) % 5   # spread load across days too
+complete._rr = int(time.time()) % 6   # spread load across days too
 
 
 # ── plan building ───────────────────────────────────────────────────────────
@@ -513,7 +572,8 @@ def _inject_statements(plan: dict, quotes: list, duration: float) -> None:
             "at": round(at, 2), "dur": dur,
             "text": str(q.get("text", ""))[:220],
             "source": str(q.get("source", ""))[:60],
-            "highlight": ""})
+            "highlight": str(q.get("highlight", ""))[:80],
+            **({"url": str(q["url"])[:220]} if q.get("url") else {})})
 
 
 def _parse_json(raw: str) -> dict:
@@ -628,9 +688,10 @@ def validate(plan: dict, duration: float, words: list = None) -> dict:
         "music": {"track": "none", "volume": 0.15},
         "format": "source",
     }
-    out["format"] = ("9:16" if str(plan.get("format", "")).strip().startswith("9")
-                     else "16:9" if str(plan.get("format", "")).strip()
-                     .startswith("16") else "source")
+    # FORMAT: user's standing choice is "source" (their tap of `orig` is the
+    # real control). The planner may only change it via the format buttons
+    # afterwards — ignore whatever shape the planner guesses here.
+    out["format"] = "source"
 
     cuts = []
     for c in plan.get("cuts") or []:
@@ -679,11 +740,11 @@ def validate(plan: dict, duration: float, words: list = None) -> dict:
                            "words": words_pc,
                            "font": font}
 
-    ttl = plan.get("title")
-    if isinstance(ttl, dict) and str(ttl.get("text", "")).strip():
-        out["title"] = {"text": str(ttl["text"]).strip()[:40],
-                        "at": _num(ttl.get("at"), 0, max(0, duration - 1)),
-                        "dur": _num(ttl.get("dur"), 1.0, 5.0, 2.5)}
+    # Title cards OFF by default (user decision: they covered the hook and
+    # added nothing). Kept in the schema so a future "add a title" request
+    # can turn it back on with one line here.
+    if plan.get("title"):
+        print(f"plan: title card dropped: {plan['title']!r}"[:120])
 
     for b in plan.get("broll") or []:
         if not isinstance(b, dict):
@@ -693,8 +754,8 @@ def validate(plan: dict, duration: float, words: list = None) -> dict:
         url = ""
         if str(b.get("type", "")).strip() == "page":
             u = str(b.get("url", "")).strip()
-            if re.match(r"^https://(en\.wikipedia\.org|[^/]*\.(?:gov|mil))/",
-                        u) or re.match(
+            if re.match(r"^https://(en\.(?:wikipedia|wikiquote)\.org|"
+                        r"[^/]*\.(?:gov|mil))/", u) or re.match(
                         r"^https://(www\.)?(nasa|fbi|cdc|nist|nsa|noaa)\.gov/",
                         u):
                 btype, url = "page", u
@@ -724,10 +785,15 @@ def validate(plan: dict, duration: float, words: list = None) -> dict:
         hl = str(s.get("highlight", "")).strip()[:80]
         if hl and hl.lower() not in text.lower():
             hl = ""
-        out["statements"].append({
-            "at": round(at, 2), "dur": round(dur, 2),
-            "text": text, "source": str(s.get("source", "")).strip()[:60],
-            "highlight": hl})
+        rec = {"at": round(at, 2), "dur": round(dur, 2),
+               "text": text, "source": str(s.get("source", "")).strip()[:60],
+               "highlight": hl}
+        # real page URL (allowlisted) -> renderer screenshots + zooms the quote
+        u = str(s.get("url", "")).strip()
+        if re.match(r"^https://(en\.(?:wikipedia|wikiquote)\.org|"
+                    r"[^/]*\.(?:gov|mil))/", u):
+            rec["url"] = u
+        out["statements"].append(rec)
         if len(out["statements"]) >= 3:
             break
 

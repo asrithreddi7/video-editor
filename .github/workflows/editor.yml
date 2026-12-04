@@ -39,6 +39,7 @@ jobs:
       GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
       OPENROUTER_API_KEYS: ${{ secrets.OPENROUTER_API_KEYS }}
       GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
+      CLOUDFLARE_AI_KEYS: ${{ secrets.CLOUDFLARE_AI_KEYS }}
       PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
       PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
       TG_BASE: http://127.0.0.1:8081

@@ -158,11 +158,15 @@ def stock_query(prompt: str) -> str:
 
 
 def build_stock_clip(path: str, d: float, info: dict,
-                     out: pathlib.Path) -> None:
-    """Normalize real footage to source dims/duration: center-crop to frame,
-    loop if shorter than the window, drop its audio, crossfade the edges."""
+                     out: pathlib.Path, start: float = 0.0) -> None:
+    """Normalize real footage to source dims/duration: skip any dark leader,
+    center-crop to frame, loop if shorter than the window, drop its audio,
+    crossfade the edges."""
     w, h, fps = info["w"], info["h"], info["fps"]
-    vf = (f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+    head = (f"trim=start={start:.3f},setpts=PTS-STARTPTS,"
+            if start > 0.05 else "")
+    vf = (f"{head}scale={w}:{h}:force_original_aspect_ratio=increase,"
+          f"crop={w}:{h},"
           f"setsar=1,fps={fps:.3f},format=yuv420p,"
           f"fade=t=in:st=0:d=0.25,"
           f"fade=t=out:st={max(0.0, d - 0.25):.3f}:d=0.25")
@@ -215,7 +219,8 @@ def gather_broll(items: list, workdir: pathlib.Path, info: dict) -> dict:
             if vid and vid.get("path"):
                 try:
                     clip = workdir / f"broll_{i}.mp4"
-                    build_stock_clip(vid["path"], d, info, clip)
+                    build_stock_clip(vid["path"], d, info, clip,
+                                     start=float(vid.get("start") or 0))
                     print(f"broll[{i}] stock VIDEO: {vid.get('source')} "
                           f"({q!r})")
                     clips[i] = str(clip)
@@ -347,6 +352,35 @@ def render(source: str, plan: dict, words: list, out_path: str,
         st = dict(st, at=round(map_t(float(st["at"])), 2))
         if st["at"] < out_dur - 0.5:
             statements.append(st)
+
+    # ── quote SCREENSHOTS: real page, zoomed to the quote when detectable ──
+    stmt_bg = {}                       # statement index -> screenshot clip
+    if statements:
+        try:
+            import media as _media
+        except ImportError:
+            _media = None
+        for j, st in enumerate(statements):
+            if _media is None or not st.get("url"):
+                continue
+            try:
+                shot = _media.screenshot_quote(
+                    st["url"], st.get("highlight") or st["text"],
+                    workdir, TW, TH)
+            except Exception as e:  # noqa: BLE001 — fall back to text card
+                print(f"statement screenshot failed: {str(e)[:140]}")
+                shot = None
+            if not shot:
+                continue
+            sdir = workdir / "stmts" / str(j)
+            sdir.mkdir(parents=True, exist_ok=True)
+            built = build_broll_clips(
+                [{"dur": float(st.get("dur", 5.0))}], {0: shot["path"]},
+                dict(info, w=TW, h=TH), sdir, zoom=0.05, headroom=1.25)
+            if 0 in built:
+                stmt_bg[j] = built[0]
+                print(f"statement {j}: quote page background "
+                      f"({'zoomed' if shot['zoomed'] else 'full page'})")
     ass_path = None
     fontsdir = ""
     if (cap and cap.get("enabled") and words_out) or title or statements:
@@ -361,11 +395,16 @@ def render(source: str, plan: dict, words: list, out_path: str,
                                       TW, TH, out_dur,
                                       statements=statements))
 
-    # ── inputs: 0 = source, 1..n = broll clips, then optional music ─────────
+    # ── inputs: 0 = source, 1..n = broll clips, statement shots, then music ──
     inputs = ["-i", source]
     clip_ids = {}
     for idx, (i, clip) in enumerate(sorted(clips.items()), start=1):
         clip_ids[i] = idx
+        inputs += ["-i", clip]
+    stmt_ids = {}
+    for idx, (j, clip) in enumerate(sorted(stmt_bg.items()),
+                                    start=len(clip_ids) + 1):
+        stmt_ids[j] = idx
         inputs += ["-i", clip]
     music_idx = None
     if music_path and os.path.exists(music_path) and \
@@ -434,6 +473,18 @@ def render(source: str, plan: dict, words: list, out_path: str,
         parts.append(f"{cur}[b{i}]overlay=0:0:"
                      f"enable='between(t,{so:.3f},{eo:.3f})'{nxt}")
         cur = nxt
+
+    # ── quote-page screenshots replace the frame during statement windows ───
+    for j, sid in stmt_ids.items():
+        st = statements[j]
+        so = float(st["at"])
+        eo = min(out_dur, so + float(st.get("dur", 5.0)))
+        if eo - so < 0.5:
+            continue
+        parts.append(f"[{sid}:v]setpts=PTS-STARTPTS+{so:.3f}*TB[sb{j}]")
+        parts.append(f"{cur}[sb{j}]overlay=0:0:"
+                     f"enable='between(t,{so:.3f},{eo:.3f})'[sv{j}]")
+        cur = f"[sv{j}]"
 
     # ── statement cards: dim the frame so the quote reads ───────────────────
     for j, st in enumerate(statements):
