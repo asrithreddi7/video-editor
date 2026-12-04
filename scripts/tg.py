@@ -16,6 +16,17 @@ import urllib.request
 
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_BASE = os.environ.get("TG_BASE", "https://api.telegram.org")
+CLOUD = "https://api.telegram.org"
+
+# HYBRID ROUTING (learned the hard way): the local Bot API server's session
+# never receives pending updates — 101 runs polled it and got [] every time
+# while api.telegram.org was holding the user's messages (verified live).
+# So CHAT traffic goes to the CLOUD; the local server is used ONLY for file
+# transfers (getFile local paths / sendVideo of up to 2000 MB).
+CLOUD_METHODS = {
+    "getUpdates", "sendMessage", "sendChatAction", "answerCallbackQuery",
+    "sendChatPhoto", "sendDocument", "editMessageText",
+}
 
 
 class TGError(RuntimeError):
@@ -25,7 +36,9 @@ class TGError(RuntimeError):
 def _url(method: str) -> str:
     if not TG_TOKEN:
         raise TGError("TG_TOKEN not set")
-    return f"{TG_BASE}/bot{TG_TOKEN}/{method}"
+    local = TG_BASE.startswith("http://127") or TG_BASE.startswith("http://localhost")
+    base = CLOUD if (local and method in CLOUD_METHODS) else TG_BASE
+    return f"{base}/bot{TG_TOKEN}/{method}"
 
 
 def call(method: str, params: dict = None, timeout: int = 60):

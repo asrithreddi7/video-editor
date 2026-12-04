@@ -55,6 +55,14 @@ for _ in $(seq 1 30); do
   code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$PORT/" || true)
   if [ -n "$code" ] && [ "$code" != "000" ]; then
     echo "local Bot API server ready on :$PORT (unlimited file downloads)"
+    # HTTP being up isn't enough — the proxy must answer real bot calls
+    ME=$(curl -s "http://127.0.0.1:$PORT/bot$TG_TOKEN/getMe" 2>/dev/null \
+         | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ok"))' \
+         2>/dev/null || echo "unreachable")
+    if [ "$ME" != "True" ]; then
+      echo "::warning::local getMe failed ($ME) — file transfers may fail"
+      python3 scripts/tgnotify.py "⚠️ local file server answers HTTP but getMe failed ($ME) — file transfers may fail"
+    fi
     exit 0
   fi
   sleep 1
