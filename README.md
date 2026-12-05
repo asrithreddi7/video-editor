@@ -41,7 +41,7 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
 | **B-roll footage** | Real stock **video clips and photos** from Pexels, Pixabay, Wikimedia Commons, **NASA video + photos**, Internet Archive, Openverse — **zero AI-generated imagery, ever**. A shot with no real source simply stays plain footage |
 | **B-roll quality gate** | Dark/blank clips rejected (dark leaders skipped instead), **burned-in watermark/promo text OCR-rejected** (static text found in 2+ sampled frames = reject — no more `HIGHERCALLING88.COM`), results ranked by narration match, paused `401` keys auto-disabled, long queries retried short |
 | **B-roll pacing** | Shots run **5–9 seconds**, auto-spaced ≥3s apart, never clustered — and the hook (first 3s) always stays clean |
-| **Page shots** | Facts trigger a headless-Chrome screenshot of the **real source page** (Wikipedia / `*.gov` — allowlisted), cropped to frame, with a slow drift |
+| **Page shots** | Facts trigger a **live screen-recording of the real source page** (Wikipedia / `*.gov` — allowlisted): headless Chrome loads it, holds the headline, then smooth-scrolls to the narrated depth — the "someone is looking this up right now" beat. Frames are stitched at their real capture timestamps (smooth even when bursty) and freeze-padded so the clip always covers the window. **Static screenshot + slow drift is the automatic fallback** whenever recording fails (short window, no Chrome, blocked page) — never fatal | $0 |
 | **Bottom-right PiP** | Your video shrinks into a **rounded-corner box in the bottom-right**, lifted clear of the caption zone, and **plays over every B-roll/page window** — you are never fully hidden |
 | **Statement / quote canvas** | Sourced quotes (Wikiquote / Wikipedia, ≥2 shared keywords with your transcript) are shown as a **screenshot of the real quote on its source page**: Chrome text-fragment detection zooms to the exact sentence, then a **yellow highlighter sweeps left→right across it**. Fabricated cards are impossible — any statement that can't be matched to a real provided quote is discarded (never a "—Speaker" text card), and if the planner drops real quotes they're **auto-injected** at non-hook beats |
 | **Canvas formats** | `9:16` (vertical, blurred-fill), `16:9`, or **`source`** (default — your original dimensions) |
@@ -144,9 +144,10 @@ scripts/plan.py     provider ring + transcript + quotes → validated JSON plan,
                     with the cut safety net, quote-snap, auto-cuts and
                     title/format defaults
 scripts/media.py    free B-roll fetchers (Pexels, Pixabay, Wikimedia, Archive,
-                    Openverse, NASA video+photos) + headless-Chrome page
-                    screenshots & quote zoom-detection, with dark/blank/
-                    off-topic/watermark quality gates
+                    Openverse, NASA video+photos) + headless-Chrome LIVE page
+                    recordings (CDP screencast, screenshot fallback) &
+                    quote zoom-detection, with dark/blank/off-topic/
+                    watermark quality gates
 scripts/renderv.py  cuts + canvas format + B-roll/PiP overlays + ASS
                     captions/quote-canvas + music — one ffmpeg graph
 scripts/tg.py       thin Bot API client (cloud or local server)
@@ -224,9 +225,11 @@ NON-NEGOTIABLE RULES
   matching a provided quote is DISCARDED — never fabricate a quote card or
   an attribution like "Speaker". If real quotes exist but the model dropped
   them, auto-inject 1–2 at non-hook beats.
-- Page b-roll = headless-Chrome screenshot of the allowlisted page
-  (en.wikipedia.org, *.gov) only. Same allowlist enforced in validator AND
-  renderer (defence in depth).
+- Page b-roll = headless-Chrome on the allowlisted page (en.wikipedia.org,
+  *.gov) only, recorded as a LIVE smooth-scroll video of the real page
+  (CDP screencast); static screenshot + drift is the fallback whenever
+  recording fails. Same allowlist enforced in validator AND renderer
+  (defence in depth).
 - Your own video is NEVER hidden: a rounded-corner PiP in the BOTTOM-RIGHT,
   lifted clear of the caption zone, plays over every B-roll/page window.
 - If the planner returns 0 cuts, derive cuts deterministically from Whisper
@@ -286,10 +289,10 @@ DELIVERABLES
 
 ### Roadmap
 
-- **Screen-recorded page shots** — headless-Chrome `record_video`: the real
-  page scrolls to the narrated paragraph (same allowlist, screenshot fallback)
 - **News & documentary material** — Universal Newsreels/Prelinger collections
   (public domain), press-photo search styles, broadcast-look stock
+- **`/make` script mode** — topic in → script + Kokoro voiceover + stock
+  footage out (voice ring: Kokoro → edge-tts → Piper)
 - **SFX layer, big-number callouts, map tiles, karaoke captions, preview
   renders, SRT export, auto-Shorts splitting, thumbnails**
 

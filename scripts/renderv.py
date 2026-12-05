@@ -215,9 +215,10 @@ def gather_broll(items: list, workdir: pathlib.Path, info: dict) -> dict:
     """Resolve each B-roll item to an overlay clip.
 
     footage: stock VIDEO -> stock PHOTO (Ken-Burns) -> dropped (never AI).
-    page:    headless-Chrome screenshot of the real URL -> slow-drift clip;
-             if the screenshot fails the shot is DROPPED (a page shot with
-             no page is worse than plain footage).
+    page:    LIVE screen-recording of the real URL (smooth auto-scroll,
+             same Chrome + allowlist) -> else headless-Chrome screenshot
+             -> slow-drift clip; if both fail the shot is DROPPED (a page
+             shot with no page is worse than plain footage).
     Any step failing just drops to the next — never fatal."""
     if not items:
         return {}
@@ -230,8 +231,26 @@ def gather_broll(items: list, workdir: pathlib.Path, info: dict) -> dict:
     for i, item in enumerate(items):
         d = float(item.get("dur", 4.0))
 
-        # ── page shot: screenshot the real public page (no stock search) ──
+        # ── page shot: LIVE recording of the real page (no stock search) ──
         if item.get("type") == "page" and item.get("url") and media:
+            rec = None
+            if d >= 4.0:
+                try:
+                    rec = media.record_page(item["url"], workdir,
+                                             info["w"], info["h"], d)
+                except Exception as e:  # noqa: BLE001
+                    print(f"page record[{i}] {type(e).__name__}: {str(e)[:120]}")
+                    rec = None
+            if rec:
+                try:
+                    clip = workdir / f"broll_{i}.mp4"
+                    build_stock_clip(rec, d, info, clip)
+                    clips[i] = str(clip)
+                    print(f"broll[{i}] PAGE recording: {item['url']}")
+                    continue
+                except Exception as e:  # noqa: BLE001
+                    print(f"page record[{i}] encode failed: {str(e)[:120]}")
+            # fallback (or short window): static screenshot + slow drift
             try:
                 shot = media.screenshot_page(item["url"], workdir,
                                              info["w"], info["h"])
@@ -242,7 +261,7 @@ def gather_broll(items: list, workdir: pathlib.Path, info: dict) -> dict:
                 pages[i] = shot
                 print(f"broll[{i}] PAGE screenshot: {item['url']}")
                 continue
-            print(f"broll[{i}] page screenshot failed — shot dropped")
+            print(f"broll[{i}] page shot failed — dropped")
             continue
 
         q = stock_query(item.get("prompt", ""))

@@ -20,6 +20,7 @@ extension; ffprobe sniffs content anyway) or broll_<slug>_<n>.jpg.
 
 from __future__ import annotations
 
+import base64
 import html
 import json
 import os
@@ -1070,6 +1071,275 @@ def screenshot_page(url: str, workdir: pathlib.Path,
         except OSError:
             pass
         return None
+    return str(out)
+
+
+def record_page(url: str, workdir: pathlib.Path, w: int, h: int,
+                dur: float = 6.0) -> str | None:
+    """LIVE screen-recording of a real allowlisted page — batch 1.
+
+    Opens the page in the SAME headless Chrome as screenshots, holds the
+    top of the page for a beat, then smooth-scrolls to ~70% depth while a
+    DevTools-Protocol screencast captures frames. The frames are stitched
+    back at their REAL capture timestamps (concat demuxer), so even a
+    bursty capture stays smooth.
+
+    Returns an MP4 path, or None → caller falls back to the static
+    screenshot clip. Allowlist enforced first, hard deadline, never fatal.
+    A recording is a real browser session on a real page — still zero AI
+    imagery, still no login-walled content.
+    """
+    if not _allowed_page(url):
+        print(f"media: record URL not allowed: {url}")
+        return None
+    exe = _chrome()
+    if not exe:
+        return None
+    try:
+        import websocket              # websocket-client (requirements.txt)
+    except ImportError:
+        print("media: websocket-client not installed — recording skipped")
+        return None
+    import select as _select
+
+    dur = max(3.0, min(float(dur), 12.0))
+    workdir.mkdir(parents=True, exist_ok=True)
+    slug = _slug(re.sub(r"[^a-z0-9]+", " ", url.lower()), 40).replace(" ", "_")
+    prof = workdir / "_crprofile"
+    proc, ws = None, None
+    frames = []                        # (epoch_ms, jpeg bytes)
+    try:
+        cmd = [exe, "--headless=new", "--disable-gpu", "--no-sandbox",
+               "--disable-dev-shm-usage", "--hide-scrollbars",
+               "--disable-extensions", "--mute-audio",
+               f"--window-size={w},{h}", f"--user-data-dir={prof}",
+               "--remote-debugging-port=0", "about:blank"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True)
+        # Chrome prints "DevTools listening on ws://127.0.0.1:PORT/..."
+        port = None
+        end = time.monotonic() + 15
+        while time.monotonic() < end and port is None and proc.poll() is None:
+            r, _, _ = _select.select([proc.stderr], [], [], 1.0)
+            if r:
+                line = proc.stderr.readline()
+                m = re.search(r"DevTools listening on "
+                              r"ws://127\.0\.0\.1:(\d+)", line or "")
+                if m:
+                    port = int(m.group(1))
+        if not port:
+            print("media: Chrome debug port never came up — no recording")
+            return None
+        tabs = json.loads(urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/json/list", timeout=10)
+            .read().decode() or "[]")
+        ws_url = next((t.get("webSocketDebuggerUrl") for t in tabs
+                       if t.get("type") == "page" and t.get("webSocketDebuggerUrl")),
+                      None)
+        if not ws_url:
+            print("media: no debuggable page target — no recording")
+            return None
+        ws = websocket.create_connection(ws_url, timeout=10)
+
+        seq = [0]
+
+        def send(method, params=None):
+            seq[0] += 1
+            ws.send(json.dumps({"id": seq[0], "method": method,
+                                "params": params or {}}))
+            return seq[0]
+
+        def pump(mid=None, until=None, limit=12.0):
+            """Receive until command `mid` is answered and (optionally)
+            `until()` is true — always dispatching screencast/load events."""
+            deadline = time.monotonic() + limit
+            got = False
+            while time.monotonic() < deadline:
+                if until is not None and until() and (mid is None or got):
+                    return True
+                if mid is None and until is None:
+                    return True
+                if got and until is None:
+                    return True
+                try:
+                    ws.settimeout(max(0.1, min(0.5,
+                                              deadline - time.monotonic())))
+                    msg = json.loads(ws.recv())
+                except Exception:      # noqa: BLE001 — timeout, keep trying
+                    if time.monotonic() >= deadline:
+                        return got
+                    continue
+                if msg.get("method") == "Page.screencastFrame":
+                    p = msg.get("params") or {}
+                    try:
+                        data = base64.b64decode(p.get("data") or "")
+                    except Exception:  # noqa: BLE001
+                        data = b""
+                    ts = float((p.get("metadata") or {}).get("timestamp") or 0)
+                    if data and ts > 0:
+                        frames.append((ts * 1000.0, data))
+                    try:
+                        ws.send(json.dumps({
+                            "id": seq[0] + 100000 + len(frames),
+                            "method": "Page.screencastFrameAck",
+                            "params": {"sessionId": p.get("sessionId")}}))
+                    except Exception:  # noqa: BLE001
+                        pass
+                elif msg.get("method") == "Page.loadEventFired":
+                    loaded["v"] = True
+                elif msg.get("id") == mid:
+                    got = True
+                    if until is None:
+                        return True
+            return got
+
+        # viewport = output frame size (portrait shorts and landscape alike)
+        i = send("Emulation.setDeviceMetricsOverride",
+                 {"width": int(w), "height": int(h), "deviceScaleFactor": 1,
+                  "mobile": bool(h > w)})
+        pump(i)
+        pump(send("Page.enable"))
+        pump(send("Runtime.enable"))
+        nav = send("Page.navigate", {"url": url})
+        loaded = {"v": False}
+        # Page.loadEventFired marks the DOM ready; then give images/fonts a
+        # beat so the recording doesn't start on a white skeleton
+        pump(nav, until=lambda: loaded["v"], limit=15)
+        load_end = time.monotonic() + 10
+        while time.monotonic() < load_end and not loaded["v"]:
+            try:
+                ws.settimeout(0.4)
+                msg = json.loads(ws.recv())
+                if msg.get("method") == "Page.loadEventFired":
+                    loaded["v"] = True
+                elif msg.get("method") == "Page.screencastFrame":
+                    continue           # screencast not started yet
+            except Exception:          # noqa: BLE001
+                pass
+        time.sleep(1.0)
+
+        pump(send("Page.startScreencast",
+                  {"format": "jpeg", "quality": 70, "maxWidth": int(w),
+                   "maxHeight": int(h), "everyNthFrame": 1}))
+        t_start = time.monotonic()
+        time.sleep(0.6)                # hold on the headline — reads better
+        scroll_ms = int(max(2.0, dur - 1.0) * 1000)
+        expr = ("(() => { const total = Math.max("
+                "document.documentElement.scrollHeight - innerHeight, 0);"
+                "const target = Math.min(total, Math.max(total * 0.7, 480));"
+                f"const ms = {scroll_ms}, t0 = performance.now();"
+                "function step(t){ const k = Math.min(1, (t - t0) / ms);"
+                "const e = 1 - Math.pow(1 - k, 2);"
+                "window.scrollTo(0, target * e);"
+                "if (k < 1) requestAnimationFrame(step); }"
+                "requestAnimationFrame(step); })()")
+        pump(send("Runtime.evaluate", {"expression": expr}))
+        # capture until the scroll has finished + a short settle
+        while time.monotonic() - t_start < dur + 0.6:
+            try:
+                ws.settimeout(0.3)
+                msg = json.loads(ws.recv())
+                if msg.get("method") == "Page.screencastFrame":
+                    p = msg.get("params") or {}
+                    data = base64.b64decode(p.get("data") or "")
+                    ts = float((p.get("metadata") or {}).get("timestamp") or 0)
+                    if data and ts > 0:
+                        frames.append((ts * 1000.0, data))
+                    ws.send(json.dumps({
+                        "id": seq[0] + 100000 + len(frames),
+                        "method": "Page.screencastFrameAck",
+                        "params": {"sessionId": p.get("sessionId")}}))
+            except Exception:          # noqa: BLE001
+                pass
+        try:
+            send("Page.stopScreencast")
+        except Exception:              # noqa: BLE001
+            pass
+    except Exception as e:             # noqa: BLE001
+        print(f"media: recording failed: {type(e).__name__}: {str(e)[:140]}")
+        return None
+    finally:
+        try:
+            if ws is not None:
+                ws.close()
+        except Exception:              # noqa: BLE001
+            pass
+        try:
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:      # noqa: BLE001
+                    proc.kill()
+        except Exception:              # noqa: BLE001
+            pass
+        try:
+            import shutil
+            shutil.rmtree(prof, ignore_errors=True)
+        except Exception:              # noqa: BLE001
+            pass
+
+    need = max(12, int(dur * 3))
+    if len(frames) < need:
+        print(f"media: only {len(frames)} frames captured "
+              f"(<{need}) — falling back to screenshot")
+        return None
+    fdir = workdir / "_recframes"
+    fdir.mkdir(exist_ok=True)
+    for old in fdir.glob("*.jpg"):
+        old.unlink()
+    items, last_ts = [], None
+    for n, (ts, data) in enumerate(sorted(frames)):
+        if ts == last_ts:
+            continue
+        last_ts = ts
+        p = fdir / f"f{n:05d}.jpg"
+        p.write_bytes(data)
+        items.append((p, ts))
+    if len(items) < need:
+        print(f"media: {len(items)} unique frames — falling back")
+        return None
+    # stitch at REAL capture times (a bursty screencast stays smooth);
+    # concat resolves paths against the list's own dir -> write ABSOLUTE.
+    # Screencast is silent during static holds, so the clip runs short —
+    # freeze-pad the LAST frame (a settled reading position) to land on
+    # exactly the window duration the renderer asked for.
+    spans = []
+    for k, (_, ts) in enumerate(items):
+        d = ((items[k + 1][1] - ts) / 1000.0) if k + 1 < len(items) else 0.2
+        spans.append(max(0.033, min(d, 0.5)))
+    total = sum(spans)
+    if total < dur:
+        spans[-1] = min(2.5, spans[-1] + (dur - total))
+    lines = []
+    for k, (p, _) in enumerate(items):
+        lines.append(f"file '{p.resolve()}'\nduration {spans[k]:.3f}")
+    lines.append(f"file '{items[-1][0].resolve()}'")
+    lst = fdir / "concat.txt"
+    lst.write_text("\n".join(lines))
+    out = workdir / f"rec_{slug or 'page'}.mp4"
+    # concat can shave the tail (its final duplicate line drops duration;
+    # -t+tpad+concat also mis-trims) — so DON'T trim here: clone-freeze 3s
+    # past the end, always over-covering the window. build_stock_clip trims
+    # to the exact duration downstream, so no loop jump can be seen.
+    cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
+           "-i", str(lst), "-an",
+           "-vf", (f"scale={w}:{h}:flags=bicubic,setsar=1,format=yuv420p,"
+                   "tpad=stop_mode=clone:stop_duration=3"),
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+           str(out)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            print(f"media: recording encode failed: {r.stderr[:200]}")
+            return None
+    except Exception as e:             # noqa: BLE001
+        print(f"media: recording encode failed: {str(e)[:140]}")
+        return None
+    if not out.exists() or out.stat().st_size < 10000:
+        return None
+    print(f"media: recorded {len(items)} frames -> {out.name} "
+          f"({out.stat().st_size // 1024} KB)")
     return str(out)
 
 
