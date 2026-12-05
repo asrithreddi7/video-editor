@@ -89,6 +89,19 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
 | **Stock & archives** | Pexels, Pixabay, Wikimedia, Internet Archive, Openverse, NASA, Wikiquote — several need **no keys at all** | $0 |
 | **Render** | One ffmpeg graph: cuts → blurred-fill canvas → B-roll/page overlays → bottom-right PiP → captions/title/quote-canvas → ducked music | $0 |
 
+### ✅ Post-render visual QA
+
+After every render the finished MP4 is **sampled at 6 checkpoints** — hook,
+statement canvas, B-roll window, mid-video, ending — and judged twice:
+a **deterministic luma pass** (`signalstats`, catches black/frozen frames
+with no model involved) and a **vision-only model pass** that checks the
+frames against the plan: canvas actually visible? captions legible and clear
+of the PiP? watermark text anywhere? The verdict comes back as
+**"⚠️ QA spotted: …"** with a nudge to reply + re-render. Clean renders stay
+silent. QA runs inside its own error trap — it can never fail a good
+render, and a text-only fallback model is excluded from the ring so a blind
+model can never hallucinate defects.
+
 ### 🔒 Privacy & safety
 
 - This repo is public **code only** — videos are never stored anywhere; only
@@ -219,6 +232,13 @@ NON-NEGOTIABLE RULES
 - If the planner returns 0 cuts, derive cuts deterministically from Whisper
   word timings (remove pauses ≥0.9 s, keep 0.25 s breath, never split words).
 - Cut-vs-transcript safety net: drop/shrink cuts that delete unique words.
+- After every render, run a visual QA pass: sample ~6 frames (hook, statement
+  canvas, B-roll, middle, end), check luma deterministically for
+  black/frozen frames, then ask a VISION-capable model (exclude text-only
+  providers — a blind model hallucinates defects) whether canvas/captions/
+  PiP match the plan; message the user "⚠️ QA spotted: …" on defects and
+  stay silent when clean. QA runs in its own error trap and can never fail
+  a finished render.
 - Editing taste in the system prompt: clean cold open, captions never open
   on filler, cuts/picture changes on semantic beats not timers, fewer longer
   shots, emotional lines get plain footage, honor explicit user instructions
@@ -270,8 +290,6 @@ DELIVERABLES
   page scrolls to the narrated paragraph (same allowlist, screenshot fallback)
 - **News & documentary material** — Universal Newsreels/Prelinger collections
   (public domain), press-photo search styles, broadcast-look stock
-- **Visual QA pass** — post-render frame extraction judged by the vision
-  model: black frames, overlaps, missing canvas caught before you see them
 - **SFX layer, big-number callouts, map tiles, karaoke captions, preview
   renders, SRT export, auto-Shorts splitting, thumbnails**
 

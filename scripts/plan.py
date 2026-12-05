@@ -30,10 +30,12 @@ Plan schema (all times in SOURCE seconds):
 validate() clamps everything — the renderer never sees junk.
 """
 
+import base64
 import json
 import os
 import pathlib
 import re
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -490,11 +492,14 @@ def _cf(system, text, frames, temperature) -> str:
     raise last or RuntimeError("cloudflare unusable")
 
 
-def complete(system, text, frames=None, video=None, temperature=0.4) -> str:
+def complete(system, text, frames=None, video=None, temperature=0.4,
+             vision=False) -> str:
     """Provider chain with SHARED LOAD: every provider with keys is in the
     ring; the starting point rotates per call so no single quota absorbs
     all the work. First success wins, every failure logged, and a provider
-    that fails keeps rotating to the next one in this call."""
+    that fails keeps rotating to the next one in this call.
+    vision=True drops text-only providers — a blind model must never answer
+    a question about pixels (it would hallucinate defects)."""
     chain = [
         ("gemini", lambda: _gemini(system, text, frames, video, temperature)),
         ("openrouter", lambda: _openrouter(system, text, frames, temperature)),
@@ -503,6 +508,8 @@ def complete(system, text, frames=None, video=None, temperature=0.4) -> str:
         ("cloudflare", lambda: _cf(system, text, frames, temperature)),
         ("pollinations", lambda: _pollinations(system, text, temperature)),
     ]
+    if vision:
+        chain = [c for c in chain if c[0] != "pollinations"]
     # rotate starting index: 1 call to each in turn -> quotas deplete evenly
     start = complete._rr % len(chain)
     complete._rr += 1
@@ -523,6 +530,145 @@ def complete(system, text, frames=None, video=None, temperature=0.4) -> str:
 
 
 complete._rr = int(time.time()) % 6   # spread load across days too
+
+
+# ── post-render visual QA ─────────────────────────────────────────────────────
+_QA_SYSTEM = (
+    "You are a strict video QC inspector for short-form video. You get "
+    "frames sampled from a FINISHED render, each labelled with its timestamp "
+    "and what MUST be visible there. Report only concrete, visible defects — "
+    "never taste, never suggestions. Answer EXACTLY as JSON: "
+    '{"issues":["defect", ...]} with at most 4 entries, each under 90 '
+    'characters; use {"issues":[]} when everything looks right. Look for: '
+    "black or near-black frames where content is expected; a quote/statement "
+    "frame that does NOT show a source-page screenshot with visible quoted "
+    "text; captions missing, unreadable, cut off at the edges, or overlapping "
+    "the bottom-right video box; any burned-in watermark/promo text (URL, "
+    "@handle, site name); garbled or doubled text; unrelated or nonsense "
+    "imagery for the labelled content.")
+
+
+def _out_time(t: float, cuts: list) -> float:
+    """Source-timeline second -> output-timeline second (cuts removed)."""
+    removed = 0.0
+    for c in cuts or []:
+        if float(c["start"]) >= t:
+            continue
+        removed += min(t, float(c["end"])) - float(c["start"])
+    return max(0.0, t - removed)
+
+
+def _qa_samples(plan: dict, out_dur: float, limit: int = 6) -> list:
+    """(t, role) pairs covering every layer the render composes."""
+    cuts = plan.get("cuts") or []
+    picks = [(0.5, "opening (hook): plain captions over your video, "
+                   "no overlays yet")]
+    for st in (plan.get("statements") or [])[:2]:
+        t = float(st.get("at", 0)) + min(2.0, float(st.get("dur", 5)) * 0.6)
+        picks.append((_out_time(t, cuts),
+                      "statement/quote canvas: a REAL source-page screenshot "
+                      "fills the frame with the quoted sentence visible and a "
+                      "yellow highlighter on it"))
+    for b in (plan.get("broll") or [])[:2]:
+        t = float(b.get("at", 0)) + float(b.get("dur", 6)) * 0.5
+        role = ("page shot: real webpage screenshot filling the frame"
+                if b.get("type") == "page" else
+                f"B-roll footage (search: {str(b.get('prompt', ''))[:50]})")
+        picks.append((_out_time(t, cuts),
+                      role + "; your video stays visible in a rounded "
+                              "bottom-right box"))
+    picks.append((out_dur * 0.5, "middle: burned-in captions legible, "
+                                 "clear of the bottom-right box"))
+    picks.append((max(0.0, out_dur - 0.7), "final second: ending frame, "
+                                           "captions still readable"))
+    # map to output time, clamp, dedupe (>=0.4s apart), cap
+    out = []
+    for t, role in sorted(picks):
+        t = min(max(t, 0.3), max(0.3, out_dur - 0.3))
+        if out and t - out[-1][0] < 0.4:
+            continue
+        out.append((round(t, 2), role))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def qa_frames(path, plan: dict, out_dur: float) -> list:
+    """Sample the finished render and return visible defects (may be []).
+
+    Two independent checks: deterministic signalstats luma on every sample
+    (catches the frozen-black / broken-overlay class of bug without any
+    model), then a VISION-ONLY ring pass that judges composition against
+    what the plan promised. Never raises — QA must not fail a good render."""
+    issues = []
+    try:
+        if not out_dur or out_dur < 1:
+            return []
+        samples = _qa_samples(plan or {}, float(out_dur))
+        if not samples:
+            return []
+        wd = pathlib.Path(path).resolve().parent / "qa"
+        wd.mkdir(exist_ok=True)
+        for old in wd.glob("*.jpg"):
+            old.unlink()
+        imgs = []
+        for i, (t, role) in enumerate(samples):
+            jpg = wd / f"qa{i:02d}.jpg"
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.2f}",
+                     "-i", str(path), "-frames:v", "1",
+                     "-vf", "scale=512:-2", "-q:v", "6", str(jpg)],
+                    capture_output=True, text=True, timeout=30, check=True)
+            except Exception:                      # noqa: BLE001
+                continue
+            if not jpg.exists() or not jpg.stat().st_size:
+                continue
+            # deterministic black-frame check — no model needed
+            # (loglevel must stay >= info: metadata=print IS info-level,
+            #  and studio-range pure black reads YAVG=16.0)
+            try:
+                r = subprocess.run(
+                    ["ffmpeg", "-ss", f"{t:.2f}",
+                     "-i", str(path), "-frames:v", "1",
+                     "-vf", "signalstats,metadata=print", "-f", "null", "-"],
+                    capture_output=True, text=True, timeout=30)
+                m = re.search(r"lavfi\.signalstats\.YAVG=([\d.]+)",
+                              r.stdout + r.stderr)
+                if m and float(m.group(1)) <= 17.5:
+                    issues.append(f"black frame at {t:.1f}s ({role[:40]})")
+                    continue
+            except Exception:                      # noqa: BLE001
+                pass
+            imgs.append((t, role, base64.b64encode(jpg.read_bytes()).decode()))
+        if not imgs:
+            return issues[:4]
+        body = [f"Finished render, {float(out_dur):.1f}s. Frames below:"]
+        for i, (t, role, _) in enumerate(imgs, 1):
+            body.append(f"Frame {i} @ {t:.1f}s — MUST show: {role}")
+        body.append("List visible defects only.")
+        try:
+            raw = complete(_QA_SYSTEM, "\n".join(body),
+                           frames=[b for _, _, b in imgs],
+                           temperature=0.1, vision=True)
+        except Exception as e:                     # noqa: BLE001
+            print(f"QA vision unavailable, local checks only: "
+                  f"{str(e)[:120]}")
+            return issues[:4]
+        data = _parse_json(raw)
+        got = data.get("issues") if isinstance(data, dict) else None
+        if isinstance(got, list):
+            for s in got[:4]:
+                s = str(s).strip().strip('".,; ')
+                if s and len(s) >= 8 and s.lower() not in \
+                        [i.lower() for i in issues]:
+                    issues.append(s[:110])
+        else:
+            print(f"QA: unparsed verdict: {raw[:160]!r}")
+        return issues[:5]
+    except Exception as e:                         # noqa: BLE001
+        print(f"QA skipped: {type(e).__name__}: {str(e)[:160]}")
+        return issues[:4]
 
 
 # ── plan building ───────────────────────────────────────────────────────────

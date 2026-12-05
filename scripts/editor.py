@@ -445,6 +445,23 @@ def do_render(sess: dict, chat_id: int) -> None:
         state.save_session(chat_id, sess)
         state.push("render done")
         print(f"delivered: {stats}")
+        # post-render VISUAL QA: sample the finished file, judge it against
+        # the plan, tell the user what's wrong — silent when clean.
+        try:
+            issues = planner.qa_frames(str(out), sess["plan"],
+                                       stats.get("out_dur", 0))
+            if issues:
+                tg.call("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": "⚠️ QA spotted:\n"
+                            + "\n".join(f"• {i}" for i in issues)
+                            + "\n\nReply with a change to re-plan, then tap "
+                              "✅ to re-render."})
+                print(f"QA issues: {issues}")
+            else:
+                print("QA: clean")
+        except Exception as e:  # noqa: BLE001 — QA never fails a render
+            print(f"QA skipped: {type(e).__name__}: {str(e)[:160]}")
     except Exception as e:  # noqa: BLE001 — back to awaiting, tap retries
         print(f"RENDER FAILED: {e}\n{traceback.format_exc()}")
         sess["status"] = "awaiting"
