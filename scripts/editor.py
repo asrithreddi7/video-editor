@@ -17,6 +17,7 @@ import base64
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -42,8 +43,26 @@ HELP = (
     "• Reply in plain English to change it — as many rounds as you like, "
     "even after a render (then tap ✅ to render the new version)\n"
     "• ✅ Render it → finished MP4 comes back here\n"
+    "• `/make <topic>` → no video? I write the script, narrate it and "
+    "build a plan from REAL footage — then you ✅\n"
     "• 🗑 cancel → throw the session away\n\n"
-    "Commands: /new  /status  /cancel  /help"
+    "Commands: /make  /new  /status  /cancel  /help"
+)
+
+MAKE_SYSTEM = (
+    "You write scripts for short vertical videos (45-75 seconds, spoken "
+    "aloud by one narrator, no music cues, no stage directions). "
+    "Answer EXACTLY as JSON: "
+    '{"voice":"male"|"female","lines":["line one", "..."]}'
+    " Rules: 6-10 lines, 110-170 words total; line 1 is a scroll-stopping "
+    "hook that states the surprising fact or conflict outright; every line "
+    "is natural spoken English (contractions fine), one sentence or clause "
+    "each, no emojis, no hashtags, no 'in this video', never ask to like "
+    "or subscribe; include concrete checkable facts — real names, numbers, "
+    "dates, places — because the editor searches stock footage and source "
+    "pages for exactly those nouns; close on a thought that lands, not a "
+    "call to action. voice = the narrator gender that suits the topic "
+    "(male unless told otherwise)."
 )
 
 
@@ -258,6 +277,227 @@ def handle_video(msg: dict, chat_id: int) -> None:
     print(f"plan sent for {name}")
 
 
+def handle_make(topic: str, chat_id: int) -> None:
+    """/make <topic> — topic IN, ordinary session OUT.
+
+    script (LLM ring) → narration (Kokoro → edge-tts → Piper) → Whisper
+    word timings on the generated audio → REAL stock footage from the
+    topic's own nouns → one muxed 1080×1920 source video → then the
+    EXACT same plan/confirm/render loop as an uploaded video. The built
+    source is sent back to the chat once so its file_id persists (the
+    normal storage rule: videos live only as Telegram file_ids)."""
+    sess = state.load_session(chat_id)
+    if sess and sess.get("status") == "rendering":
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": "⏳ still rendering — hold on"})
+        return
+
+    def step(text: str) -> None:
+        tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        tg.call("sendMessage", {"chat_id": chat_id, "text": text})
+
+    replacing = " (replacing the current session)" if sess else ""
+    step(f"✍️ writing a script — “{topic[:60]}”…{replacing}")
+
+    # 1. script from the same rotating LLM ring as the planner
+    #    (retry: a weak ring member can answer in prose/'OK'/off-topic
+    #     text instead of a script — each retry also rotates the ring)
+    data, lines, last = None, [], ""
+    for attempt in range(5):
+        try:
+            raw = planner.complete(MAKE_SYSTEM, f"Topic: {topic}",
+                                    temperature=0.75).strip()
+            if "```" in raw:                   # strip code fences
+                m = re.search(r"```(?:json)?\s*(.*?)```", raw, re.S)
+                if m:
+                    raw = m.group(1).strip()
+            s, e = raw.find("{"), raw.rfind("}")
+            if s < 0 or e <= s:
+                raise ValueError(f"no JSON in response: {raw[:80]!r}")
+            data = json.loads(raw[s:e + 1])
+            lines = [str(l).strip() for l in (data.get("lines") or [])
+                     if str(l).strip()]
+            if len(lines) < 2:
+                raise ValueError("fewer than 2 lines in script")
+            # CONTENT GATE: the script must be about the topic — ring
+            # members occasionally answer 'OK' or serve unrelated cached
+            # text; a script that never names a topic word never ships.
+            topic_words = [w for w in re.findall(r"[a-z0-9']+", topic.lower())
+                           if len(w) >= 4]
+            joined = " ".join(lines).lower()
+            if topic_words and not any(w in joined for w in topic_words):
+                raise ValueError("script never mentions the topic "
+                                 f"({', '.join(topic_words[:3])})")
+            break
+        except Exception as ex:          # noqa: BLE001
+            last = str(ex)[:200]
+            data = None
+            print(f"make script attempt {attempt + 1}: {last}")
+    if not data or len(lines) < 2:
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": f"❌ script failed after retries: "
+                                        f"{last or 'unknown'} — send "
+                                        "/make again"})
+        return
+    g = str(data.get("voice") or "male").lower()
+    voice = "af_heart" if (g.startswith("f") or g.startswith("af")) \
+        else "am_fenrir"
+    slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")[:40] \
+        or "make"
+    name = f"make_{slug}.mp4"
+    src = WORK / "source" / name
+    src.parent.mkdir(parents=True, exist_ok=True)
+    wav = src.with_suffix(".wav")
+
+    # 2. narration — voice ring, never fatal per engine
+    step(f"🎙️ narrating — {voice} (Kokoro → edge-tts → Piper)…")
+    res = None
+    try:
+        import narrate
+        res = narrate.narrate({"lines": lines, "voice": voice}, wav)
+    except Exception as ex:          # noqa: BLE001
+        print(f"narrate failed: {str(ex)[:200]}")
+    if not res:
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": "❌ no voice engine worked (Kokoro, "
+                                        "edge-tts, Piper) — send /make again "
+                                        "in a few minutes"})
+        return
+
+    # 3. REAL base footage from the topic's nouns (never AI imagery)
+    step("🎞️ finding REAL footage for the base…")
+    import media
+    try:
+        q = renderv.stock_query(topic)
+    except Exception:                # noqa: BLE001
+        q = topic
+    vid = img = None
+    for kind, fn in (("video", media.find_video), ("image", media.find_image)):
+        try:
+            hit = fn(q, WORK)
+        except Exception as ex:      # noqa: BLE001
+            print(f"make stock {kind}: {str(ex)[:120]}")
+            hit = None
+        if hit and hit.get("path"):
+            if kind == "video":
+                vid = hit
+            else:
+                img = hit
+            break
+    if not vid and not img:
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": f"❌ no real footage found for "
+                                        f"{q!r} — send /make with a "
+                                        "different topic"})
+        return
+
+    # 4. mux: footage (looped/cropped to 1080×1920) + narration = source
+    dur = float(res["duration"])
+    vf = ("scale=1080:1920:force_original_aspect_ratio=increase,"
+          "crop=1080:1920,fps=30")
+    if vid:
+        head = ["-stream_loop", "-1", "-i", vid["path"]]
+        src_desc = vid.get("source") or "stock"
+    else:
+        head = ["-loop", "1", "-i", img["path"]]
+        src_desc = img.get("source") or "stock"
+    cmd = (["ffmpeg", "-y", "-v", "error"] + head + ["-i", str(wav),
+           # EXPLICIT maps: default selection would take the STOCK clip's
+           # own soundtrack (old film noise) over the narration
+           "-map", "0:v:0", "-map", "1:a:0",
+           "-vf", vf, "-c:v", "libx264", "-preset", "veryfast",
+           "-crf", "21", "-pix_fmt", "yuv420p", "-c:a", "aac",
+           "-b:a", "160k", "-t", f"{dur:.2f}",
+           "-movflags", "+faststart", str(src)])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    except Exception as ex:          # noqa: BLE001
+        r = None
+        print(f"make mux failed: {str(ex)[:200]}")
+    if r is None or r.returncode != 0 or not src.exists():
+        err = (r.stderr or "")[-300:] if r else ""
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": f"❌ building the base failed: "
+                                        f"{err or 'ffmpeg'}"})
+        return
+
+    # 5. from here it is an ordinary session: transcribe → frames → plan
+    step("🎤 transcribing the narration (word timings)…")
+    info = renderv.probe(str(src))
+    tr = transcribe.transcribe(str(src), str(WORK / "words.json"))
+    # SANITY GUARD: generated audio occasionally makes Whisper hallucinate
+    # ("I'm I'm I'm" loops → 16 words). The script is KNOWN — if the
+    # transcript captures less than half of it, transcribe once more.
+    expect = sum(len(str(l).split()) for l in lines)
+    if len(tr["words"]) < max(6, expect // 2):
+        print(f"whisper looked wrong ({len(tr['words'])}w vs ~{expect}w "
+              "expected) — retrying")
+        tr = transcribe.transcribe(str(src), str(WORK / "words.json"))
+    print(f"make: {name} {info['dur']:.1f}s, {len(tr['words'])} words "
+          f"(script ~{expect})")
+
+    frames = extract_frames(src, info["dur"])
+    quotes = []
+    try:
+        kws = media.keywords(" ".join(l["text"]
+                                      for l in tr["lines"])[:6000], 8)
+        quotes = media.find_statements(kws)
+        print(f"{len(quotes)} statements found for {kws}")
+    except Exception as ex:          # noqa: BLE001
+        print(f"WARN statements: {str(ex)[:160]}")
+    video_uri = None
+    if src.stat().st_size <= planner.MAX_VIDEO_MB * 1048576:
+        try:
+            video_uri = planner.upload_video(str(src))
+        except Exception as ex:      # noqa: BLE001
+            print(f"WARN video upload: {str(ex)[:160]}")
+
+    step("🧠 planning the edit — cuts, captions, B-roll (a minute)…")
+    p = planner.build_plan(tr, info["dur"], [], frames=frames,
+                            quotes=quotes, video=video_uri,
+                            words=tr["words"])
+
+    # 6. persist the built source: send it once, keep its file_id (the
+    #    same storage rule as uploaded videos — no bytes in the state repo)
+    file_id = None
+    try:
+        tg.call("sendChatAction", {"chat_id": chat_id,
+                                    "action": "upload_video"})
+        sent = tg.send_video(chat_id, str(src),
+                             caption=f"🧱 base footage ({src_desc}) + "
+                                     f"{voice} narration — the plan below "
+                                     "edits this")
+        file_id = (sent.get("video") or {}).get("file_id")
+    except Exception as ex:          # noqa: BLE001
+        print(f"WARN base video send: {str(ex)[:200]}")
+
+    sess = {
+        "status": "awaiting",
+        "src_msg_id": None,
+        "file_id": file_id,
+        "name": name,
+        "title": topic,
+        "made": {"topic": topic, "voice": voice, "script": lines},
+        "duration": info["dur"],
+        "info": info,
+        "words": tr["words"],
+        "lines": tr["lines"],
+        "instructions": [],
+        "frames": frames,
+        "quotes": quotes,
+        "video_uri": video_uri,
+        "plan": p,
+        "plan_msg_id": None,
+        "created": time.time(),
+        "updated": time.time(),
+    }
+    state.save_session(chat_id, sess)
+    push_plan_message(sess, chat_id)
+    state.save_session(chat_id, sess)
+    state.push(f"/make session: {topic[:60]}")
+    print(f"/make plan sent for {topic!r}")
+
+
 def handle_text(msg: dict, chat_id: int) -> None:
     text = (msg.get("text") or "").strip()
     if not text:
@@ -284,6 +524,20 @@ def handle_text(msg: dict, chat_id: int) -> None:
             state.push("session cancelled")
         tg.call("sendMessage", {"chat_id": chat_id,
                                 "text": "session dropped — send a new video 📹"})
+        return
+    if text.startswith("/make"):
+        parts = re.split(r"\s+", text, maxsplit=1)
+        topic = parts[1].strip() if len(parts) > 1 else ""   # /make@Bot t
+        if not topic:
+            tg.call("sendMessage", {"chat_id": chat_id, "text":
+                                    "usage: `/make <topic>`\n\n"
+                                    "e.g. `/make the 1958 Greenland "
+                                    "hydrogen bomb` — I write the script, "
+                                    "narrate it and build the plan from "
+                                    "REAL footage",
+                                    "parse_mode": "Markdown"})
+            return
+        handle_make(topic, chat_id)
         return
 
     if not sess:

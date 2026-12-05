@@ -96,6 +96,18 @@ jobs:
           path: ~/.cache/huggingface
           key: whisper-${{ env.WHISPER_MODEL }}-v1
 
+      # /make voice ring: Kokoro model files (~340 MB) + Piper voices —
+      # narrate.py downloads them on the first run, the cache keeps runs 2+
+      # offline for voice
+      - name: Cache Kokoro + Piper voice models
+        if: steps.chk.outputs.ready == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/kokoro
+            ~/piper
+          key: kokoro-v1.0-onnx-piper-v1
+
       - name: Cache local Bot API binary (built once)
         if: steps.chk.outputs.ready == 'true'
         uses: actions/cache@v4

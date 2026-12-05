@@ -76,6 +76,9 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
   ✅ Render, 🗑 Cancel — or type anything (*"captions in Anton, lime green"*,
   *"no music"*, *"more b-roll on the facts"*)
 - Failed renders return to *awaiting* with the reason — one tap retries
+- **`/make <topic>`** — no video? It writes the script, narrates it with
+  the voice ring (**Kokoro `am_fenrir`/`af_heart` → edge-tts → Piper**),
+  builds a real-stock 1080×1920 base and drops into the *same* plan/✅ loop
 - `/new` `/status` `/cancel` `/help`; one active session per chat
 
 ### 🏗 Infrastructure (all $0)
@@ -293,8 +296,6 @@ DELIVERABLES
 
 ### Roadmap
 
-- **`/make` script mode** — topic in → script + Kokoro voiceover + stock
-  footage out (voice ring: Kokoro → edge-tts → Piper)
 - **SFX layer, big-number callouts, map tiles, karaoke captions, preview
   renders, SRT export, auto-Shorts splitting, thumbnails**
 

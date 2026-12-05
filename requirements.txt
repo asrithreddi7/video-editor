@@ -1,2 +1,8 @@
 faster-whisper>=1.0.0
 websocket-client>=1.7.0
+# /make voice ring (all three verified coexisting on py3.11):
+# Kokoro (local model, am_fenrir/af_heart — model files cached by CI),
+# edge-tts (free neural, no key), Piper (local, last resort)
+kokoro-onnx>=0.4.5
+edge-tts>=6.1.0
+piper-tts>=1.2.0

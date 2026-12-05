@@ -526,6 +526,12 @@ def complete(system, text, frames=None, video=None, temperature=0.4,
         try:
             out = fn()
             if out and out.strip():
+                # JUNK GATE: every caller here expects JSON — a member
+                # answering a bare 'OK'/'yes' (seen live: an endpoint
+                # returning plain-text 200s) is broken, not done. Push on
+                # to the next ring member instead of shipping garbage.
+                if len(out) < 12 and "{" not in out and "[" not in out:
+                    raise RuntimeError(f"junk response {out.strip()[:12]!r}")
                 if tried:
                     print(f"plan via {name} (after: {', '.join(tried)})")
                 return out
