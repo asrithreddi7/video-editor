@@ -30,6 +30,7 @@ Plan schema (all times in SOURCE seconds):
 validate() clamps everything — the renderer never sees junk.
 """
 
+import ast
 import base64
 import json
 import os
@@ -722,11 +723,26 @@ def build_plan(transcript: dict, duration: float, instructions: list,
 
     raw = complete(SYSTEM, "\n\n".join(user), frames=frames, video=video,
                    temperature=0.4)
+    # a member can return prose/quote-broken JSON — rotate the ring twice
+    # more before giving up, instead of crashing the update loop
+    for attempt in range(3):
+        try:
+            parsed = _parse_json(raw)
+            break
+        except Exception as e:                        # noqa: BLE001
+            if attempt == 2:
+                tg_err = f"planner JSON failed 3x: {str(e)[:160]}"
+                print(tg_err)
+                raise RuntimeError(tg_err) from None
+            print(f"plan JSON attempt {attempt + 1}: {str(e)[:120]} — "
+                  "retrying ring")
+            raw = complete(SYSTEM, "\n\n".join(user), frames=frames,
+                           video=video, temperature=0.55)
     # "no cuts" style orders must survive validation's auto-silence fallback
     no_cuts = any(re.search(r"\b(no|don'?t|without|never)\s+cuts?\b"
                              r"|\bkeep\s+(all|every|the full)", str(i), re.I)
                   for i in instructions)
-    out = validate(_parse_json(raw), duration, words=words,
+    out = validate(parsed, duration, words=words,
                    auto_cuts=not no_cuts)
     out["statements"] = _snap_statements(out["statements"], quotes)
     if quotes and not out["statements"]:
@@ -826,7 +842,28 @@ def _parse_json(raw: str) -> dict:
     end = raw.rfind("}")
     if start < 0 or end <= start:
         raise RuntimeError(f"planner returned no JSON: {raw[:200]}")
-    return json.loads(raw[start:end + 1])
+    seg = raw[start:end + 1]
+    try:
+        return json.loads(seg)
+    except ValueError:
+        pass
+    # MODEL-QUOTED JSON: a ring member occasionally returns Python repr
+    # (single quotes) — json dies with "Expecting property name enclosed
+    # in double quotes: line 1 column 2". Same data, recoverable.
+    try:
+        obj = ast.literal_eval(seg)
+        if isinstance(obj, dict):
+            print(f"plan: repaired single-quoted JSON ({seg[:60]!r})")
+            return obj
+    except Exception:                                  # noqa: BLE001
+        pass
+    # last resort: swap quote styles where quotes are clearly delimiters
+    # (keys and values) — only if nothing better worked
+    fixed = re.sub(r"(?<![A-Za-z0-9])'([^'\n]*)'\s*([,:}\]])",
+                   lambda m: f'"{m.group(1)}"{m.group(2)}', seg)
+    fixed = re.sub(r"(?<=[{,\[])'([^'\n]*)'\s*:", lambda m:
+                   f'"{m.group(1)}":', fixed)
+    return json.loads(fixed)   # raises the original error if still broken
 
 
 def _num(v, lo, hi, default=0.0) -> float:
