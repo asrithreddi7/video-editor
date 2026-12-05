@@ -11,6 +11,7 @@ All methods raise TGError with Telegram's own description on failure.
 import json
 import os
 import subprocess
+import time
 import urllib.error
 import urllib.request
 
@@ -41,21 +42,46 @@ def _url(method: str) -> str:
     return f"{base}/bot{TG_TOKEN}/{method}"
 
 
-def call(method: str, params: dict = None, timeout: int = 60):
-    """JSON POST (GET for read-only is unnecessary — POST works everywhere)."""
+def call(method: str, params: dict = None, timeout: int = 60,
+         retries: int = 3):
+    """JSON POST (GET for read-only is unnecessary — POST works everywhere).
+
+    TRANSIENT NETWORK RETRY: a single `Connection reset by peer` from
+    api.telegram.org (seen live on the runner, Errno 104) used to bubble up
+    and kill the whole run. Resets/timeouts/5xx now retry with backoff —
+    only a real Telegram API error (4xx with description) raises at once.
+    """
     data = json.dumps(params or {}).encode()
-    req = urllib.request.Request(
-        _url(method), data=data, headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            out = json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        raise TGError(f"{method}: HTTP {e.code} {e.read()[:300]!r}") from None
-    except Exception as e:  # noqa: BLE001 — surface network issues plainly
-        raise TGError(f"{method}: {e}") from None
-    if not out.get("ok"):
-        raise TGError(f"{method}: {out.get('description')}")
-    return out["result"]
+    for attempt in range(max(1, retries)):
+        req = urllib.request.Request(
+            _url(method), data=data,
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                out = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                wait = 1.5 * (attempt + 1)
+                print(f"tg: {method} HTTP {e.code} — retry in {wait:.0f}s")
+                time.sleep(wait)
+                continue
+            raise TGError(f"{method}: HTTP {e.code} {e.read()[:300]!r}") \
+                from None
+        except Exception as e:  # noqa: BLE001 — surface network issues plainly
+            transient = any(s in str(e) for s in (
+                "reset", "timed out", "timeout", "aborted", "closed",
+                "unreachable", "resolution", "Broken pipe"))
+            if transient and attempt < retries - 1:
+                wait = 1.5 * (attempt + 1)
+                print(f"tg: {method} net error ({str(e)[:80]}) — "
+                      f"retry in {wait:.0f}s")
+                time.sleep(wait)
+                continue
+            raise TGError(f"{method}: {e}") from None
+        if not out.get("ok"):
+            raise TGError(f"{method}: {out.get('description')}")
+        return out["result"]
+    raise TGError(f"{method}: retries exhausted")  # unreachable
 
 
 def send_video(chat_id, path, caption="", reply_markup=None, timeout=1800):

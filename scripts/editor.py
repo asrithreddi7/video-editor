@@ -537,11 +537,14 @@ def main() -> int:
                                                    "callback_query"]},
                               timeout=45)
         except tg.TGError as e:
-            if polls == 0:
-                print(f"::error::getUpdates failed: {e}")
-                return 1
+            # NEVER kill the run over a poll blip — Telegram/CGNAT resets
+            # (Errno 104) happen and used to take the whole bot offline with
+            # zero messages. Warn, wait, retry until the budget is spent.
+            if time.time() >= deadline:
+                print(f"WARN getUpdates at budget end: {e}")
+                break
             print(f"WARN getUpdates: {e} — retrying")
-            time.sleep(3)
+            time.sleep(5)
             continue
         polls += 1
         if updates:
