@@ -419,9 +419,10 @@ def _commons_video(query: str, workdir: pathlib.Path):
     return None
 
 
-def _archive_video(query: str, workdir: pathlib.Path):
+def _archive_video(query: str, workdir: pathlib.Path, collections: str = ""):
     dl = _deadline()
-    q = urllib.parse.quote(f"{query} AND mediatype:movies")
+    q = urllib.parse.quote(f"{query} AND mediatype:movies"
+                           + (f" AND ({collections})" if collections else ""))
     url = ("https://archive.org/advancedsearch.php?q=" + q
            + "&fl[]=identifier&rows=10&output=json")
     data = _get_json(url)
@@ -473,8 +474,24 @@ def _archive_video(query: str, workdir: pathlib.Path):
             path = _grab(u, workdir, query, "video", deadline=dl)
             if path:
                 return {"path": path, "kind": "video",
-                        "source": "Internet Archive", "credit": str(ident)}
+                        "source": ("Internet Archive (newsreel)"
+                                   if collections else "Internet Archive"),
+                        "credit": str(ident)}
     return None
+
+
+# Universal Newsreels (1929-67, public domain) + Prelinger Archives —
+# genuine "news channel" footage for history/documentary narration.
+_NEWSREEL_SCOPE = ("collection:universal_newsreels OR collection:prelinger")
+
+
+def _newsreel_video(query: str, workdir: pathlib.Path):
+    """Public-domain newsreel search — the real newsreel look (crowds,
+    headlines spinning, press conferences) instead of modern stock. Same
+    metadata relevance gate + dark-leader skip + size caps as the plain
+    archive fetcher; keyless. Tried BEFORE generic archive so period
+    material wins when the narration is about the past."""
+    return _archive_video(query, workdir, collections=_NEWSREEL_SCOPE)
 
 
 def _nasa_video(query: str, workdir: pathlib.Path):
@@ -576,7 +593,7 @@ def find_video(query: str, workdir: pathlib.Path, _again: bool = True) -> dict |
     query = str(query).strip() or "b-roll"
     workdir = pathlib.Path(workdir)
     for fn in (_pexels_video, _pixabay_video, _commons_video,
-               _nasa_video, _archive_video):
+               _nasa_video, _newsreel_video, _archive_video):
         if any(p in fn.__name__ for p in _DEAD):
             continue
         try:

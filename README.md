@@ -38,7 +38,7 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
 
 | Feature | Details |
 |---------|---------|
-| **B-roll footage** | Real stock **video clips and photos** from Pexels, Pixabay, Wikimedia Commons, **NASA video + photos**, Internet Archive, Openverse — **zero AI-generated imagery, ever**. A shot with no real source simply stays plain footage |
+| **B-roll footage** | Real stock **video clips and photos** from Pexels, Pixabay, Wikimedia Commons, **NASA video + photos**, **Universal Newsreels / Prelinger** (genuine public-domain 1929–67 "news channel" footage for history & documentary beats), Internet Archive, Openverse — **zero AI-generated imagery, ever**. A shot with no real source simply stays plain footage |
 | **B-roll quality gate** | Dark/blank clips rejected (dark leaders skipped instead), **burned-in watermark/promo text OCR-rejected** (static text found in 2+ sampled frames = reject — no more `HIGHERCALLING88.COM`), results ranked by narration match, paused `401` keys auto-disabled, long queries retried short |
 | **B-roll pacing** | Shots run **5–9 seconds**, auto-spaced ≥3s apart, never clustered — and the hook (first 3s) always stays clean |
 | **Page shots** | Facts trigger a **live screen-recording of the real source page** (Wikipedia / `*.gov` — allowlisted): headless Chrome loads it, holds the headline, then smooth-scrolls to the narrated depth — the "someone is looking this up right now" beat. Frames are stitched at their real capture timestamps (smooth even when bursty) and freeze-padded so the clip always covers the window. **Static screenshot + slow drift is the automatic fallback** whenever recording fails (short window, no Chrome, blocked page) — never fatal | $0 |
@@ -86,7 +86,7 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
 | **Local Bot API server** | Telegram's own server, built once and cached on the runner — removes the cloud 20 MB cap (**2 GB in, 2 GB out**) | $0 |
 | **Whisper** (`faster-whisper`, small/int8) | Local CPU transcription with word timings | $0 |
 | **Planner ring** | Six free providers, see above | $0 |
-| **Stock & archives** | Pexels, Pixabay, Wikimedia, Internet Archive, Openverse, NASA, Wikiquote — several need **no keys at all** | $0 |
+| **Stock & archives** | Pexels, Pixabay, Wikimedia, Internet Archive (incl. **public-domain Universal Newsreels/Prelinger**), Openverse, NASA, Wikiquote — several need **no keys at all** | $0 |
 | **Render** | One ffmpeg graph: cuts → blurred-fill canvas → B-roll/page overlays → bottom-right PiP → captions/title/quote-canvas → ducked music | $0 |
 
 ### ✅ Post-render visual QA
@@ -289,8 +289,6 @@ DELIVERABLES
 
 ### Roadmap
 
-- **News & documentary material** — Universal Newsreels/Prelinger collections
-  (public domain), press-photo search styles, broadcast-look stock
 - **`/make` script mode** — topic in → script + Kokoro voiceover + stock
   footage out (voice ring: Kokoro → edge-tts → Piper)
 - **SFX layer, big-number callouts, map tiles, karaoke captions, preview

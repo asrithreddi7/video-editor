@@ -141,6 +141,13 @@ EDITING RULES (talking-head craft — these override your instincts):
   Footage/photos: only REAL sources (Pexels, Pixabay, Wikimedia Commons,
   Internet Archive, NASA, Openverse) — AI imagery is forbidden; for
   archival claims write an archival-style phrase ("1960s archive street").
+  NEWS & DOCUMENTARY beats (history, scandal, "the media reported",
+  court/politics events): ask for the era's real material in the prompt —
+  "1960s newsreel crowd", "vintage newspaper headline press", "news studio
+  anchor desk", "1950s press conference" — the fetcher prefers genuine
+  PUBLIC-DOMAIN Universal Newsreels/Prelinger footage for such phrases,
+  newspaper/press-photo scans from Commons for headline beats, and
+  broadcast-studio stock for "the channel reported" lines.
   Prompt = literal 3-8 word search phrase made of spoken nouns. Light
   cadence: one shot per 20-45s; leave personal/emotional lines plain; each
   shot 5-9s (6 typical) — shots must feel like they LAST, never 2-3s blips;
