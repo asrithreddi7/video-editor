@@ -1091,15 +1091,159 @@ def screenshot_page(url: str, workdir: pathlib.Path,
     return str(out)
 
 
+_PACE_DROP = {
+    "the", "and", "for", "with", "that", "this", "from", "was", "were",
+    "are", "his", "her", "their", "have", "has", "had", "but", "not",
+    "you", "all", "can", "its", "into", "than", "then", "when", "what",
+    "which", "there", "they", "them", "been", "being", "who", "how",
+    "why", "our", "out", "about", "will", "would", "could", "over",
+    "after", "before", "during", "under", "between", "through",
+    "these", "those", "some", "many", "more", "most", "only", "also",
+    "just", "like", "make", "made", "take", "took", "very", "still",
+}
+
+
+def _pace_keywords(words: list, dur: float) -> list:
+    """Spoken content words that should DRIVE the recording's camera.
+
+    Picks the narration's concrete words (nouns/numbers — the things that
+    physically appear in an article) with their relative timing inside the
+    shot, deduped in spoken order. Glue words are dropped."""
+    picks, seen = [], set()
+    for w in words or []:
+        t = re.sub(r"[^\w'-]+", "", str(w.get("w") or "")).strip().lower()
+        keep = (t not in _PACE_DROP
+                and ((len(t) >= 4) or (t.isdigit() and len(t) >= 3)))
+        if not keep or t in seen:
+            continue
+        s = float(w.get("s") or 0)
+        if s > dur - 1.2:            # word lands after the shot ends
+            continue
+        seen.add(t)
+        picks.append({"t": t, "at": round(s, 2),
+                      "end": round(float(w.get("e") or s), 2),
+                      "i": len(picks)})
+        if len(picks) >= 6:
+            break
+    return picks
+
+
+_PACE_SEL = "p,li,h2,h3,td,blockquote"
+
+
+def _pace_scan_expr(kws: list) -> str:
+    """JS: find each spoken keyword in the rendered article and return its
+    block index, offset inside the block's text, and the scroll position
+    that parks it a third down the viewport."""
+    return (
+        "(()=>{const kws=" + json.dumps(kws, ensure_ascii=False) + ";"
+        "const sel='" + _PACE_SEL + "';"
+        "const blocks=[...document.querySelectorAll(sel)];"
+        "const out=[];"
+        "for(const k of kws){"
+        "for(let bi=0;bi<blocks.length;bi++){"
+        "const el=blocks[bi],r=el.getBoundingClientRect();"
+        "if(r.height<8||r.width<40)continue;"
+        "const idx=(el.textContent||'').toLowerCase().indexOf(k.t);"
+        "if(idx<0)continue;"
+        "const y=r.top+window.scrollY;"
+        "const ry=Math.max(0,Math.min(y-innerHeight*0.32,"
+        "document.documentElement.scrollHeight-innerHeight));"
+        "out.push({i:k.i,bi,idx,len:k.t.length,y:ry,"
+        "at:k.at,end:k.end});break;}"
+        "if(out.length>=3)break;}"
+        "return JSON.stringify(out);})()")
+
+
+def _pace_timeline(hits: list, dur: float) -> list:
+    """Beat plan: land on the headline → eased pan to the passage the
+    words are about → HOLD while those words are on screen → next.
+
+    A camera on a tripod, not a thumb flicking Shorts: pans take
+    0.7-1.6s (distance-scaled, ease-in-out in JS), holds last 1.7-3.4s
+    (scaled to how long the keyword is actually spoken), moves are
+    sequenced so they never overlap."""
+    stops, cursor, prev_y = [], 1.15, 0.0
+    for h in sorted(hits, key=lambda x: x["at"]):
+        if len(stops) >= (2 if dur < 8.0 else 3):
+            break
+        dist = abs(float(h["y"]) - prev_y)
+        mv = round(min(1.6, max(0.7, dist / 900.0 * 1.3)), 2)
+        arrive = max(cursor + mv, float(h["at"]) - 0.35)
+        if arrive + 1.4 > dur:
+            break
+        hold = min(3.4, max(1.7, float(h["end"]) - float(h["at"]) + 1.4))
+        depart = round(min(arrive + hold, dur - 0.3), 2)
+        stops.append({"y": round(float(h["y"]), 1),
+                      "a": round(arrive, 2), "d": depart, "mv": mv,
+                      "from": round(prev_y, 1), "bi": int(h["bi"]),
+                      "idx": int(h["idx"]), "len": int(h["len"])})
+        cursor, prev_y = depart + 0.1, float(h["y"])
+    return stops
+
+
+def _pace_expr(stops: list, lead: float = 0.0) -> str:
+    """JS choreography: drives scroll + yellow keyword highlight from the
+    timeline. CSS Custom Highlight API paints the spoken phrase; if the
+    Chrome build lacks it, the pans/holds still run (try/catch).
+    `lead` = seconds the DOM scan took before this ran — added back so
+    beats land on the narration's words, not shifted by the scan."""
+    return (
+        "(()=>{const stops=" + json.dumps(stops) + ";"
+        "try{const s=document.createElement('style');"
+        "s.textContent='::highlight(pacehl){background:#ffd54a;"
+        "color:#111;}';document.head.appendChild(s);}catch(e){}"
+        "const blocks=[...document.querySelectorAll('" + _PACE_SEL + "')];"
+        "const ease=k=>k<.5?2*k*k:1-Math.pow(-2*k+2,2)/2;"
+        "let cur=-1;"
+        "function setHL(st){"
+        "try{if(cur>=0)CSS.highlights.delete('pacehl');}catch(e){}"
+        "cur=st?st.bi:-1;if(!st)return;"
+        "try{const el=blocks[st.bi];if(!el)return;"
+        "const w=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);"
+        "let n,acc=0,a=null,b=null;"
+        "while((n=w.nextNode())){const L=n.data.length;"
+        "if(!a&&acc+L>st.idx)a=[n,st.idx-acc];"
+        "if(a&&acc+L>=st.idx+st.len){b=[n,st.idx+st.len-acc];break;}"
+        "acc+=L;}"
+        "if(!a)return;"
+        "const r=document.createRange();"
+        "r.setStart(a[0],a[1]);"
+        "r.setEnd(b?b[0]:a[0],b?b[1]:a[0].data.length);"
+        "CSS.highlights.set('pacehl',new Highlight(r));}catch(e){}}"
+        "const t0=performance.now(),off=" + json.dumps(round(lead, 2)) + ";"
+        "const endT=stops.length?stops[stops.length-1].d+0.4:0;"
+        "function frame(now){"
+        "const t=(now-t0)/1000+off;let y=window.scrollY;"
+        "for(const s of stops){"
+        "if(t>=s.d){y=s.y;continue;}"
+        "if(t>=s.a){y=s.y;break;}"
+        "const k=Math.max(0,Math.min(1,(t-(s.a-s.mv))/s.mv));"
+        "y=s.from+(s.y-s.from)*ease(k);break;}"
+        "window.scrollTo(0,y);"
+        # highlight: clear only while panning to the NEXT stop; after the
+        # last stop it stays on as the resting frame of the shot
+        "const act=stops.find(s=>t>=s.a&&t<s.d);"
+        "if(act){if(act.bi!==cur)setHL(act);}"
+        "else{const nxt=stops.find(s=>t<s.a);"
+        "if(nxt&&cur!==-1)setHL(null);}"
+        "if(t<endT)requestAnimationFrame(frame);}"
+        "requestAnimationFrame(frame);})()")
+
+
 def record_page(url: str, workdir: pathlib.Path, w: int, h: int,
-                dur: float = 6.0) -> str | None:
+                dur: float = 6.0, words: list = None) -> str | None:
     """LIVE screen-recording of a real allowlisted page — batch 1.
 
-    Opens the page in the SAME headless Chrome as screenshots, holds the
-    top of the page for a beat, then smooth-scrolls to ~70% depth while a
-    DevTools-Protocol screencast captures frames. The frames are stitched
-    back at their REAL capture timestamps (concat demuxer), so even a
-    bursty capture stays smooth.
+    Opens the page in the SAME headless Chrome as screenshots, then runs
+    a PLANNED camera move while a DevTools-Protocol screencast captures
+    frames: hold the headline, eased pan to the passage the narration is
+    talking about, HOLD there while those words are spoken (Word
+    timings from Whisper drive the beats), yellow-highlighting the
+    spoken phrase — falls back to a single smooth scroll when no spoken
+    keyword appears in the article. Frames are stitched back at their
+    REAL capture timestamps (concat demuxer), so even a bursty capture
+    stays smooth.
 
     Returns an MP4 path, or None → caller falls back to the static
     screenshot clip. Allowlist enforced first, hard deadline, never fatal.
@@ -1210,6 +1354,44 @@ def record_page(url: str, workdir: pathlib.Path, w: int, h: int,
                         return True
             return got
 
+        def eval_js(expression, limit=6.0):
+            """Runtime.evaluate that RETURNS the value — used for the DOM
+            scan (screencast frames are still acked while waiting)."""
+            mid = send("Runtime.evaluate",
+                       {"expression": expression, "returnByValue": True})
+            deadline = time.monotonic() + limit
+            while time.monotonic() < deadline:
+                try:
+                    ws.settimeout(max(0.1, min(0.5,
+                                              deadline - time.monotonic())))
+                    msg = json.loads(ws.recv())
+                except Exception:      # noqa: BLE001
+                    continue
+                if msg.get("method") == "Page.screencastFrame":
+                    p = msg.get("params") or {}
+                    try:
+                        data = base64.b64decode(p.get("data") or "")
+                    except Exception:  # noqa: BLE001
+                        data = b""
+                    ts = float((p.get("metadata") or {}).get("timestamp") or 0)
+                    if data and ts > 0:
+                        frames.append((ts * 1000.0, data))
+                    try:
+                        ws.send(json.dumps({
+                            "id": seq[0] + 300000 + len(frames),
+                            "method": "Page.screencastFrameAck",
+                            "params": {"sessionId": p.get("sessionId")}}))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
+                if msg.get("id") == mid:
+                    try:
+                        return (((msg.get("result") or {}).get("result")
+                                 or {}).get("value"))
+                    except Exception:  # noqa: BLE001
+                        return None
+            return None
+
         # viewport = output frame size (portrait shorts and landscape alike)
         i = send("Emulation.setDeviceMetricsOverride",
                  {"width": int(w), "height": int(h), "deviceScaleFactor": 1,
@@ -1239,18 +1421,39 @@ def record_page(url: str, workdir: pathlib.Path, w: int, h: int,
                   {"format": "jpeg", "quality": 70, "maxWidth": int(w),
                    "maxHeight": int(h), "everyNthFrame": 1}))
         t_start = time.monotonic()
-        time.sleep(0.6)                # hold on the headline — reads better
-        scroll_ms = int(max(2.0, dur - 1.0) * 1000)
-        expr = ("(() => { const total = Math.max("
-                "document.documentElement.scrollHeight - innerHeight, 0);"
-                "const target = Math.min(total, Math.max(total * 0.7, 480));"
-                f"const ms = {scroll_ms}, t0 = performance.now();"
-                "function step(t){ const k = Math.min(1, (t - t0) / ms);"
-                "const e = 1 - Math.pow(1 - k, 2);"
-                "window.scrollTo(0, target * e);"
-                "if (k < 1) requestAnimationFrame(step); }"
-                "requestAnimationFrame(step); })()")
-        pump(send("Runtime.evaluate", {"expression": expr}))
+
+        # ── PLANNED camera: pan to what the words are about, HOLD there,
+        #    yellow-highlight the spoken phrase (falls back to one smooth
+        #    glide when no spoken keyword appears on the page) ───────────
+        stops = []
+        try:
+            kws = _pace_keywords(words, dur)
+            if kws:
+                raw = eval_js(_pace_scan_expr(kws))
+                hits = json.loads(raw or "[]")
+                stops = _pace_timeline(hits, dur)
+                print(f"media: pace {len(kws)} keyword(s) -> "
+                      f"{len(hits)} match(es) in page -> "
+                      f"{len(stops)} stop(s)")
+        except Exception as e:         # noqa: BLE001 — glide fallback below
+            print(f"media: pace scan failed: {str(e)[:100]}")
+            stops = []
+        lead = time.monotonic() - t_start
+        if stops:
+            pump(send("Runtime.evaluate",
+                      {"expression": _pace_expr(stops, lead)}))
+        else:
+            scroll_ms = int(max(2.0, dur - 1.0) * 1000)
+            expr = ("(() => { const total = Math.max("
+                    "document.documentElement.scrollHeight - innerHeight, 0);"
+                    "const target = Math.min(total, Math.max(total * 0.7, 480));"
+                    f"const ms = {scroll_ms}, t0 = performance.now();"
+                    "function step(t){ const k = Math.min(1, (t - t0) / ms);"
+                    "const e = 1 - Math.pow(1 - k, 2);"
+                    "window.scrollTo(0, target * e);"
+                    "if (k < 1) requestAnimationFrame(step); }"
+                    "requestAnimationFrame(step); })()")
+            pump(send("Runtime.evaluate", {"expression": expr}))
         # capture until the scroll has finished + a short settle
         while time.monotonic() - t_start < dur + 0.6:
             try:

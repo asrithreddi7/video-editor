@@ -41,7 +41,7 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
 | **B-roll footage** | Real stock **video clips and photos** from Pexels, Pixabay, Wikimedia Commons, **NASA video + photos**, **Universal Newsreels / Prelinger** (genuine public-domain 1929–67 "news channel" footage for history & documentary beats), Internet Archive, Openverse — **zero AI-generated imagery, ever**. A shot with no real source simply stays plain footage |
 | **B-roll quality gate** | Dark/blank clips rejected (dark leaders skipped instead), **burned-in watermark/promo text OCR-rejected** (static text found in 2+ sampled frames = reject — no more `HIGHERCALLING88.COM`), results ranked by narration match, paused `401` keys auto-disabled, long queries retried short |
 | **B-roll pacing** | Shots run **5–9 seconds**, auto-spaced ≥3s apart, never clustered — and the hook (first 3s) always stays clean |
-| **Page shots** | Facts trigger a **live screen-recording of the real source page** (Wikipedia / `*.gov` — allowlisted): headless Chrome loads it, holds the headline, then smooth-scrolls to the narrated depth — the "someone is looking this up right now" beat. Frames are stitched at their real capture timestamps (smooth even when bursty) and freeze-padded so the clip always covers the window. **Static screenshot + slow drift is the automatic fallback** whenever recording fails (short window, no Chrome, blocked page) — never fatal | $0 |
+| **Page shots** | Facts trigger a **live screen-recording of the real source page** (Wikipedia / `*.gov` — allowlisted): headless Chrome loads it, then runs a **PLANNED camera move driven by your narration's own word timings** — hold the headline, eased pan to the passage the words are about, **HOLD while those words are on screen**, and a **yellow highlight on the spoken phrase** (CSS Custom Highlight; falls back to a single smooth glide when no keyword appears on the page) — the "someone is looking this up right now" beat, paced to the script instead of flicked like a Shorts feed. Frames are stitched at their real capture timestamps (smooth even when bursty) and freeze-padded so the clip always covers the window. **Static screenshot + slow drift is the automatic fallback** whenever recording fails (short window, no Chrome, blocked page) — never fatal | $0 |
 | **Bottom-right PiP** | Your video shrinks into a **rounded-corner box in the bottom-right**, lifted clear of the caption zone, and **plays over every B-roll/page window** — you are never fully hidden |
 | **Statement / quote canvas** | Sourced quotes (Wikiquote / Wikipedia, ≥2 shared keywords with your transcript) are shown as a **screenshot of the real quote on its source page**: Chrome text-fragment detection zooms to the exact sentence, then a **yellow highlighter sweeps left→right across it**. Fabricated cards are impossible — any statement that can't be matched to a real provided quote is discarded (never a "—Speaker" text card), and if the planner drops real quotes they're **auto-injected** at non-hook beats |
 | **Canvas formats** | `9:16` (vertical, blurred-fill), `16:9`, or **`source`** (default — your original dimensions) |
@@ -226,10 +226,14 @@ NON-NEGOTIABLE RULES
   an attribution like "Speaker". If real quotes exist but the model dropped
   them, auto-inject 1–2 at non-hook beats.
 - Page b-roll = headless-Chrome on the allowlisted page (en.wikipedia.org,
-  *.gov) only, recorded as a LIVE smooth-scroll video of the real page
-  (CDP screencast); static screenshot + drift is the fallback whenever
-  recording fails. Same allowlist enforced in validator AND renderer
-  (defence in depth).
+  *.gov) only, recorded as a LIVE video of the real page (CDP screencast)
+  with a camera paced by the narration: Whisper word timings pick the
+  spoken keywords, the DOM scan locates them in the article, then the
+  timeline pans (0.7–1.6s eased), HOLDS on the passage while its words are
+  spoken (1.7–3.4s) and yellow-highlights the phrase (sticky through the
+  final rest). No keyword on the page → one smooth glide. Static
+  screenshot + drift is the fallback whenever recording fails. Same
+  allowlist enforced in validator AND renderer (defence in depth).
 - Your own video is NEVER hidden: a rounded-corner PiP in the BOTTOM-RIGHT,
   lifted clear of the caption zone, plays over every B-roll/page window.
 - If the planner returns 0 cuts, derive cuts deterministically from Whisper

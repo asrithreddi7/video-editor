@@ -211,7 +211,8 @@ def build_stock_clip(path: str, d: float, info: dict,
           "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", str(out)])
 
 
-def gather_broll(items: list, workdir: pathlib.Path, info: dict) -> dict:
+def gather_broll(items: list, workdir: pathlib.Path, info: dict,
+                 words: list = None) -> dict:
     """Resolve each B-roll item to an overlay clip.
 
     footage: stock VIDEO -> stock PHOTO (Ken-Burns) -> dropped (never AI).
@@ -231,13 +232,23 @@ def gather_broll(items: list, workdir: pathlib.Path, info: dict) -> dict:
     for i, item in enumerate(items):
         d = float(item.get("dur", 4.0))
 
-        # ── page shot: LIVE recording of the real page (no stock search) ──
+        # ── page shot: LIVE recording of the real page (planned camera:
+        #    the narration's own words/timeings steer the pans + holds) ──
         if item.get("type") == "page" and item.get("url") and media:
             rec = None
             if d >= 4.0:
+                # narration inside THIS shot's window, times rebased to 0
+                t0 = float(item.get("at") or 0)
+                shot_words = [
+                    {"w": w.get("w"), "s": round(float(w.get("s")) - t0, 2),
+                     "e": round(float(w.get("e")) - t0, 2)}
+                    for w in (words or [])
+                    if float(w.get("e") or 0) > t0
+                    and float(w.get("s") or 0) < t0 + d]
                 try:
                     rec = media.record_page(item["url"], workdir,
-                                             info["w"], info["h"], d)
+                                             info["w"], info["h"], d,
+                                             words=shot_words)
                 except Exception as e:  # noqa: BLE001
                     print(f"page record[{i}] {type(e).__name__}: {str(e)[:120]}")
                     rec = None
@@ -394,7 +405,8 @@ def render(source: str, plan: dict, words: list, out_path: str,
     if broll_items and notify:
         notify(f"📼 fetching real stock footage for "
                f"{len(broll_items)} shot(s)…")
-    clips = gather_broll(broll_items, workdir, dict(info, w=TW, h=TH))
+    clips = gather_broll(broll_items, workdir, dict(info, w=TW, h=TH),
+                         words=words)
 
     # ── captions + title (output timeline) ──────────────────────────────────
     words_out = words_to_output(words, cuts)
