@@ -27,9 +27,11 @@ SCRIPTS = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
 import plan as planner  # noqa: E402
+import captions  # noqa: E402
 import renderv  # noqa: E402
 import state  # noqa: E402
 import tg  # noqa: E402
+import timeline  # noqa: E402
 import transcribe  # noqa: E402
 
 WORK = pathlib.Path(os.environ.get("WORK_DIR", "work"))
@@ -45,8 +47,10 @@ HELP = (
     "• ✅ Render it → finished MP4 comes back here\n"
     "• `/make <topic>` → no video? I write the script, narrate it and "
     "build a plan from REAL footage — then you ✅\n"
+    "• `/srt` → subtitles file (edit-timed) · `/audio` → the narration, "
+    "cut like the video · `/thumb [secs] [text]` → thumbnail frame\n"
     "• 🗑 cancel → throw the session away\n\n"
-    "Commands: /make  /new  /status  /cancel  /help"
+    "Commands: /make  /srt  /audio  /thumb  /new  /status  /cancel  /help"
 )
 
 MAKE_SYSTEM = (
@@ -498,6 +502,92 @@ def handle_make(topic: str, chat_id: int) -> None:
     print(f"/make plan sent for {topic!r}")
 
 
+def handle_export(cmd: str, text: str, sess: dict, chat_id: int) -> None:
+    """Packager exports: /srt (subtitles), /audio (edited narration),
+    /thumb (hook frame as a photo). All use the SAME mapper as the render,
+    so exports match the finished video exactly."""
+    plan = sess.get("plan") or {}
+    words = sess.get("words") or []
+    dur = float(sess.get("duration") or 0)
+    name = sess.get("name") or "video"
+    try:
+        tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        WORK.mkdir(exist_ok=True)
+        src = WORK / "source" / name.replace("/", "_")[:80]
+        if not (src.exists() and src.stat().st_size > 0):
+            src = WORK / "render_src.mp4"
+            tg.download(sess["file_id"], str(src))
+        cuts = timeline.normalize(dur,
+                                  timeline.snap_to_words(plan.get("cuts") or [],
+                                                         words))
+
+        if cmd == "/srt":
+            if not words:
+                tg.call("sendMessage", {"chat_id": chat_id,
+                                        "text": "no transcript for this "
+                                                "video yet — render once "
+                                                "first"})
+                return
+            m, _ = timeline.planner_mapper(plan, dur, cuts)
+            wout = captions.words_to_output(words, cuts, mapper=m)
+            srt = captions.build_srt(wout, m.out_dur)
+            if not srt.strip():
+                raise RuntimeError("empty transcript")
+            f = WORK / "export.srt"
+            f.write_text(srt)
+            tg.send_file(chat_id, str(f), "document",
+                         caption=f"📄 {name} — {srt.count(' --> ')} cues, "
+                                 f"edit-timed ({fmt_t(m.out_dur)})")
+            print(f"export: srt {f.stat().st_size}B, "
+                  f"{srt.count(' --> ')} cues")
+
+        elif cmd == "/audio":
+            if not words:
+                raise RuntimeError("no transcript — cannot edit audio")
+            out = WORK / "export_audio.mp3"
+            st = renderv.export_audio(str(src), plan, words, str(out))
+            tg.send_file(chat_id, str(out), "audio",
+                         caption=f"🎙 {name} — narration, cut+ramped like "
+                                 f"the video ({fmt_t(st['duration'])}, "
+                                 f"{st['size_mb']} MB)")
+            print(f"export: audio {st['size_mb']}MB / "
+                  f"{st['duration']}s")
+
+        elif cmd == "/thumb":
+            # /thumb            → hook frame + first script line
+            # /thumb 12.5 text  → frame at 12.5s + given headline
+            args = text.split(None, 1)[1:] if len(text.split(None, 1)) > 1 else []
+            at, head = None, ""
+            if args:
+                mm = re.match(r"^(\d+(?:\.\d+)?)\s*(.*)$", args[0])
+                if mm:
+                    at = float(mm.group(1))
+                    head = mm.group(2).strip()
+            if at is None:
+                at = words[0]["s"] if words else 1.0
+                at += 0.6
+            if not head:
+                lines = sess.get("lines") or []
+                head = (lines[0] if lines else plan.get("summary") or name)
+            out = WORK / "thumb.png"
+            ok = renderv.build_thumb(str(src), at, head, WORK, out,
+                                     font=(plan.get("captions") or {}).get("font") or "")
+            if not ok:
+                raise RuntimeError("could not grab a frame")
+            tg.send_file(chat_id, str(out), "photo",
+                         caption=f"🖼 {name} thumbnail · frame at {fmt_t(at)}")
+            print(f"export: thumb at {at}s")
+
+    except Exception as e:
+        print(f"export {cmd} failed: {e}")
+        try:
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": f"❌ {cmd} failed: "
+                                            f"{str(e)[:200]}"})
+        except Exception:
+            pass
+
+
 def handle_text(msg: dict, chat_id: int) -> None:
     text = (msg.get("text") or "").strip()
     if not text:
@@ -538,6 +628,22 @@ def handle_text(msg: dict, chat_id: int) -> None:
                                     "parse_mode": "Markdown"})
             return
         handle_make(topic, chat_id)
+        return
+
+    # ── packager exports: /srt subtitles · /audio narration · /thumb ────────
+    if text.startswith(("/srt", "/audio", "/thumb")):
+        cmd = text.split()[0].split("@")[0]
+        if not sess or not sess.get("plan"):
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "no active edit — send a video "
+                                            "or `/make <topic>` first",
+                                    "parse_mode": "Markdown"})
+            return
+        if sess["status"] == "rendering":
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "⏳ still rendering — hold on"})
+            return
+        handle_export(cmd, text, sess, chat_id)
         return
 
     if not sess:

@@ -101,6 +101,23 @@ def send_video(chat_id, path, caption="", reply_markup=None, timeout=1800):
     return json.loads(p.stdout)["result"]
 
 
+def send_file(chat_id, path, kind="document", caption="", timeout=600):
+    """Generic multipart upload: kind = document | audio | photo.
+    Same curl pattern as send_video — robust and dependency-free."""
+    if kind not in ("document", "audio", "photo"):
+        raise TGError(f"send_file: unknown kind {kind}")
+    args = ["curl", "-fsS", "--max-time", str(timeout), "-X", "POST",
+            _url("send" + kind.capitalize()),
+            "-F", f"chat_id={chat_id}",
+            "-F", f"{kind}=@{path}"]
+    if caption:
+        args += ["-F", f"caption={caption[:1000]}"]
+    p = subprocess.run(args, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise TGError(f"send{kind.capitalize()} failed: {p.stderr[-300:]}")
+    return json.loads(p.stdout)["result"]
+
+
 def download(file_id: str, dest: str) -> str:
     """Fetch a file. In local mode getFile returns an absolute runner path
     (the server already pulled the bytes from Telegram's DC) — just copy it.

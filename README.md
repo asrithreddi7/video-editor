@@ -46,6 +46,23 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
 | **Statement / quote canvas** | Sourced quotes (Wikiquote / Wikipedia, ≥2 shared keywords with your transcript) are shown as a **screenshot of the real quote on its source page**: Chrome text-fragment detection zooms to the exact sentence, then a **yellow highlighter sweeps left→right across it**. Fabricated cards are impossible — any statement that can't be matched to a real provided quote is discarded (never a "—Speaker" text card), and if the planner drops real quotes they're **auto-injected** at non-hook beats |
 | **Canvas formats** | `9:16` (vertical, blurred-fill), `16:9`, or **`source`** (default — your original dimensions) |
 
+### 🎬 Motion & look tools (Batch 4)
+
+The planner can reach for **nine cinematic tools** — with craft rules that
+keep them rare (most plans use one or two, never all):
+
+| Tool | What it does |
+|------|--------------|
+| **Speed ramps** | A baggy stretch of talking plays at 1.1–2.0× (speech stays intelligible), cut exactly around the sped-up window — picture *and* narration shift together, so captions stay glued to the words. Hook and emotional beats never ramp |
+| **Punch-in zooms** | Instant 1.06–1.30× push-in landing on an emphasized fact or punchline |
+| **Freeze frames** | The picture holds 0.5–4 s on a line that *lands* while the voice keeps going |
+| **Transitions** | `fade` / `wipe` / `flash` (0.25 s xfade + matching audio crossfade) between segments — **default is hard cuts**; seams auto-drop when there's no room |
+| **B&W moments** | One solemn/archival line dips to black & white — pairs with **grain** (temporal noise) + **vignette** for newsreel mood |
+| **Big-number callouts** | A real figure or year (`$4.2B`, `1958`) pops in center-screen for 2–3.5 s with an optional sub-line — rendered through the ASS pipeline, so it uses the same fonts as captions |
+| **Progress bar** | Thin accent bar growing along the bottom for long videos |
+| **Music ducking** | The bed now *breathes*: `sidechaincompress` drops music under the narrator's voice and lifts it in the gaps |
+| **Shared timeline** | One `Mapper` (cuts + ramps + seams) is the single source of truth — render, `/srt` and `/audio` all read it, so subtitles, audio and picture can never drift apart |
+
 ### 🅰 Captions & type
 
 - Word-timed burned-in captions with per-word accuracy, chunked `3–7w` per card
@@ -79,6 +96,11 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
 - **`/make <topic>`** — no video? It writes the script, narrates it with
   the voice ring (**Kokoro `am_fenrir`/`af_heart` → edge-tts → Piper**),
   builds a real-stock 1080×1920 base and drops into the *same* plan/✅ loop
+- **`/srt`** — subtitles file, timed to the **edited** cut (ramps and
+  transitions included, never drifting from the MP4) · **`/audio`** — the
+  narration alone, cut and ramped exactly like the video, as an MP3 ·
+  **`/thumb [secs] [headline]`** — a real frame from your video with the
+  hook line burned on, ready to upload as a thumbnail
 - `/new` `/status` `/cancel` `/help`; one active session per chat
 
 ### 🏗 Infrastructure (all $0)
@@ -151,8 +173,12 @@ scripts/media.py    free B-roll fetchers (Pexels, Pixabay, Wikimedia, Archive,
                     recordings (CDP screencast, screenshot fallback) &
                     quote zoom-detection, with dark/blank/off-topic/
                     watermark quality gates
-scripts/renderv.py  cuts + canvas format + B-roll/PiP overlays + ASS
-                    captions/quote-canvas + music — one ffmpeg graph
+scripts/renderv.py  cuts + ramps + xfade + canvas format + B-roll/PiP
+                    overlays + zoom/freeze/B&W/callout/progress layers +
+                    ASS captions/quote-canvas + ducked music — one ffmpeg
+                    graph; also /srt, /audio and /thumb exports
+scripts/timeline.py the Mapper: source↔output time for cuts, speed ramps
+                    and transition seams (one source of truth)
 scripts/tg.py       thin Bot API client (cloud or local server)
 scripts/state.py    private-repo sessions (clone/push, conflict-retried)
 scripts/local_api.sh  builds tdlib/telegram-bot-api once (cached)
@@ -296,8 +322,8 @@ DELIVERABLES
 
 ### Roadmap
 
-- **SFX layer, big-number callouts, map tiles, karaoke captions, preview
-  renders, SRT export, auto-Shorts splitting, thumbnails**
+- **SFX layer, map tiles, karaoke captions, preview renders,
+  auto-Shorts splitting**
 
 ## License / ethics
 

@@ -107,10 +107,14 @@ def _chunk(words, max_words=4, max_chars=22):
 
 def build_ass(words_out: list, captions: dict, title: dict,
               width: int, height: int, duration: float,
-              statements: list = None) -> str:
+              statements: list = None, callouts: list = None) -> str:
     """words_out: source words already mapped to output time (or raw if no cuts).
 
-    title/statements must already be on the OUTPUT timeline (renderv maps them).
+    title/statements/callouts must already be on the OUTPUT timeline
+    (renderv maps them through the timeline.Mapper).
+    callouts = [{"at","dur","text","sub"}] — big-number pop-ins, rendered
+    through the ASS pipeline so they inherit the caption font stack (no
+    fontconfig dependence, no drawtext surprises).
     """
     vertical = height >= width * 1.2
     base = round(min(width, height) * (0.078 if vertical else 0.070))
@@ -122,6 +126,7 @@ def build_ass(words_out: list, captions: dict, title: dict,
     WHITE = "&H00FFFFFF"
     title_size = round(min(width, height) * 0.105)
     stmt_size = round(min(width, height) * 0.072)
+    callout_size = round(min(width, height) * 0.145)
     # custom font only if renderv already downloaded it (style name must
     # match the TTF's family metadata — renderv passes it back via cap dict)
     font = str((captions or {}).get("_font") or "").strip() or DEFAULT_FONT
@@ -140,6 +145,7 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
 Style: Cap,{font},{base},{WHITE},{cap_color},&H00000000,&H7F000000,-1,0,0,0,100,100,0,0,1,{outline},3,2,{margin_h},{margin_h},{margin_v},1
 Style: Title,{font},{title_size},{WHITE},{WHITE},&H00000000,&H7F000000,-1,0,0,0,100,100,2,0,1,{max(4, title_size // 10)},4,8,{margin_h},{margin_h},{round(height * 0.055)},1
 Style: Statement,{font},{stmt_size},{WHITE},{WHITE},&H00111111,&HA0000000,-1,0,0,0,100,100,1,0,1,{max(4, stmt_size // 14)},6,8,{margin_h},{margin_h},0,1
+Style: Callout,{font},{callout_size},{WHITE},{cap_color},&H00111111,&H7F000000,-1,0,0,0,100,100,1,0,1,{max(5, callout_size // 9)},5,5,{margin_h},{margin_h},{round(height * 0.30)},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -175,6 +181,26 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         events.append(f"Dialogue: 3,{_fmt(s_s)},{_fmt(s_e)},Statement,,0,0,0,,"
                       f"{{\\fad(250,250)}}{text}")
 
+    for co in callouts or []:
+        text = _safe(co.get("text", "")).strip()
+        if not text:
+            continue
+        c_s = float(co["at"])
+        c_e = min(duration, c_s + max(0.8, float(co.get("dur", 2.5))))
+        if c_e - c_s < 0.5:
+            continue
+        # pop-in: start small, scale up over 0.26s, fade at both ends
+        tags = r"{\fscx65\fscy65\fad(160,240)"
+        tags += r"\t(0,260,\fscx100\fscy100)}"
+        body = text
+        sub = _safe(co.get("sub", "")).strip()
+        if sub:
+            small = max(18, round(callout_size * 0.40))
+            body += (f"{{\\N\\fs{small}\\c{cap_color}}}{sub}"
+                     f"{{\\c{WHITE}\\fs{callout_size}}}")
+        events.append(f"Dialogue: 4,{_fmt(c_s)},{_fmt(c_e)},Callout,,0,0,0,,"
+                      f"{tags}{body}")
+
     if captions and captions.get("enabled") and words_out:
         raw_words = int(captions.get("words") or 0)
         chunks = _chunk(words_out, max_words=(raw_words or 4))
@@ -206,12 +232,51 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return header + "\n".join(events) + "\n"
 
 
-def words_to_output(words: list, cuts: list) -> list:
-    """Map source words to output time, dropping anything inside a cut."""
+def _srt_ts(t: float) -> str:
+    if t < 0:
+        t = 0.0
+    h = int(t // 3600)
+    m = int((t % 3600) // 60)
+    s = t % 60
+    return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
+
+
+def build_srt(words_out: list, duration: float, max_words: int = 6) -> str:
+    """OUTPUT-timeline subtitles file (/srt) — same chunking as captions."""
+    chunks = [c for c in _chunk(words_out, max_words=max_words, max_chars=36)
+              if c]
+    out = []
+    for i, ch in enumerate(chunks):
+        start = float(ch[0]["s"])
+        if start >= duration:
+            break
+        limit = chunks[i + 1][0]["s"] if i + 1 < len(chunks) else duration
+        end = min(float(ch[-1]["e"]) + 0.15, limit, duration)
+        if end <= start:
+            end = min(start + 0.3, duration)
+        text = " ".join(str(w["w"]) for w in ch).strip()
+        if not text:
+            continue
+        out += [str(len(out) // 4 + 1), f"{_srt_ts(start)} --> {_srt_ts(end)}",
+                text, ""]
+    return "\n".join(out) + ("\n" if out else "")
+
+
+def words_to_output(words: list, cuts: list, mapper=None) -> list:
+    """Map source words to output time, dropping anything inside a cut.
+
+    With a timeline.Mapper (cuts + speed ramps + xfade seams) the mapping
+    also accounts for ramped speech and transition shifts — captions stay
+    glued to the audio no matter how the timeline is squeezed.
+    """
     out = []
     for w in words:
         s, e = w["s"], w["e"]
         if any(c["start"] < e and s < c["end"] for c in cuts):
+            continue
+        if mapper is not None:
+            out.append({"w": w["w"], "s": round(mapper.map(s), 2),
+                        "e": round(mapper.map(e), 2)})
             continue
         shift = removed_before(s, cuts)
         out.append({"w": w["w"], "s": round(s - shift, 2),

@@ -38,6 +38,7 @@ import pathlib
 import re
 import subprocess
 import time
+import timeline
 import urllib.error
 import urllib.request
 
@@ -95,7 +96,14 @@ Schema (all times are SOURCE seconds, floats):
  "statements":[{"at":0.0,"dur":5.0,"text":"<=24 words","source":"name",
                 "highlight":"2-5 words","url":"verbatim"}],
  "music":{"track":"ambient" or "none","volume":0.15},
- "format":"source" or "9:16" or "16:9"}
+ "format":"source" or "9:16" or "16:9",
+ "ramps":[{"start":0.0,"end":0.0,"rate":1.5}] or [],
+ "zooms":[{"at":0.0,"dur":2.0,"amount":1.15}] or [],
+ "freezes":[{"at":0.0,"dur":1.5}] or [],
+ "bw":[{"at":0.0,"dur":3.0}] or [],
+ "callouts":[{"at":0.0,"dur":2.5,"text":"<=14 chars","sub":"<=18 chars"}] or [],
+ "transition":"none" or "fade" or "wipe" or "flash",
+ "grain":false,"vignette":false,"progress":false}
 
 EDITING RULES (talking-head craft — these override your instincts):
 - Silence: remove dead air longer than 0.7s; leave short natural pauses
@@ -175,6 +183,29 @@ EDITING RULES (talking-head craft — these override your instincts):
   the title to the opening shot. All timestamps still come from the
   transcript — never invent times from visuals.
 - music: ambient at 0.10-0.20 volume unless the user says otherwise.
+- MOTION & LOOK TOOLS (craft, not confetti — an edit that moves in every
+  shot feels cheap; most plans should use only ONE or TWO of these):
+  * "ramps": speed up a baggy or repetitive stretch of TALKING — rate
+    1.1-1.6 (never above 1.8: speech must stay intelligible), window
+    1.5-8s, NEVER the hook, never an emotional beat, max 2 total.
+  * "zooms": instant punch-in (amount 1.1-1.22, dur 1-3s) landing exactly
+    on an emphasized fact or the punchline — max 3, never mid-list.
+  * "freezes": hold the picture 1-2s when a line LANDS (reveal,
+    punchline, drop) while the voice keeps going — max 2.
+  * "bw": dip the frame to black & white for one solemn/archival line
+    (2-5s) — pairs with grain+vignette — max 2.
+  * "callouts": BIG NUMBERS ONLY — a real figure or year ("$4.2B",
+    "1958", "66%") popped in center-screen for 2-3.5s, optional short
+    "sub" line under it ("today"), max 2, never on the hook, never a
+    full sentence (that's what captions/cards are for).
+  * "transition": DEFAULT "none" — hard cuts are the professional
+    default. Use "fade" for a chapter change, "flash" for a shock beat,
+    "wipe" for archival->modern shifts. Only when the cut list has
+    something to transition between.
+  * "grain" + "vignette": true together ONLY for archival/documentary
+    mood (newsreel material, history) — false for clean modern content.
+  * "progress": thin accent bar at the very bottom — true for videos
+    over ~40s only.
 - TASTE (professional editing craft — always on):
   * The cold open (first ~4s) stays clean: no B-roll, no cards — the face
     and the first line carry the hook.
@@ -1128,4 +1159,76 @@ def validate(plan: dict, duration: float, words: list = None,
         track = str(m.get("track", "none"))
         out["music"] = {"track": track if track in ("ambient", "none") else "none",
                         "volume": round(_num(m.get("volume"), 0.05, 0.35, 0.15), 2)}
+
+    # ── MOTION TOOLS (Batch 4) — every new field clamped before the renderer
+    #    ever sees it: bad planner output degrades to "off", never to a crash
+    out["ramps"] = timeline.normalize_ramps(plan.get("ramps"), duration,
+                                            out["cuts"])
+    zooms = []
+    for z in plan.get("zooms") or []:
+        if not isinstance(z, dict):
+            continue
+        at = _num(z.get("at"), 0, duration)
+        zd = _num(z.get("dur"), 0.6, 6.0, 2.0)
+        amt = round(_num(z.get("amount"), 1.06, 1.30, 1.15), 3)
+        if at + zd > duration:
+            zd = max(0.6, duration - at)
+        if zd < 0.4 or at >= duration:
+            continue
+        if any(o["at"] < at + zd and at < o["at"] + o["dur"]
+               for o in zooms):
+            continue
+        zooms.append({"at": round(at, 2), "dur": round(zd, 2),
+                      "amount": amt})
+    out["zooms"] = zooms[:4]
+
+    freezes = []
+    for f in plan.get("freezes") or []:
+        if not isinstance(f, dict):
+            continue
+        at = _num(f.get("at"), 0, duration)
+        fd = _num(f.get("dur"), 0.5, 4.0, 1.5)
+        if at < 1.0 or at > duration - 1.0:
+            continue
+        if any(abs(at - o["at"]) < fd + 1.0 for o in freezes):
+            continue
+        freezes.append({"at": round(at, 2), "dur": round(fd, 2)})
+    out["freezes"] = freezes[:3]
+
+    bw = []
+    for b in plan.get("bw") or []:
+        if not isinstance(b, dict):
+            continue
+        at = _num(b.get("at"), 0, duration)
+        bd = _num(b.get("dur"), 0.5, 8.0, 3.0)
+        if at + bd > duration:
+            bd = max(0.5, duration - at)
+        if bd < 0.4:
+            continue
+        bw.append({"at": round(at, 2), "dur": round(bd, 2)})
+    out["bw"] = bw[:4]
+
+    cos = []
+    for c in plan.get("callouts") or []:
+        if not isinstance(c, dict):
+            continue
+        txt = str(c.get("text", "")).strip()[:18]
+        if not txt:
+            continue
+        at = _num(c.get("at"), 0, duration)
+        cd = _num(c.get("dur"), 0.8, 5.0, 2.5)
+        if at + cd > duration:
+            cd = max(0.8, duration - at)
+        if cd < 0.5:
+            continue
+        cos.append({"at": round(at, 2), "dur": round(cd, 2), "text": txt,
+                    "sub": str(c.get("sub", "")).strip()[:20]})
+    out["callouts"] = cos[:3]
+
+    out["transition"] = (str(plan.get("transition") or "none").lower()
+                         if str(plan.get("transition") or "none").lower()
+                         in ("fade", "wipe", "flash") else "none")
+    out["grain"] = bool(plan.get("grain"))
+    out["vignette"] = bool(plan.get("vignette"))
+    out["progress"] = bool(plan.get("progress"))
     return out

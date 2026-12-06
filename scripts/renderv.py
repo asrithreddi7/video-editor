@@ -17,6 +17,7 @@ as trusted but still clamps defensively.
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -211,6 +212,34 @@ def build_stock_clip(path: str, d: float, info: dict,
           "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", str(out)])
 
 
+def build_freeze_clip(src: str, at: float, d: float, info: dict,
+                      out: pathlib.Path) -> bool:
+    """FREEZE FRAME: hold one source frame for d seconds (narration keeps
+    running underneath — the overlay only replaces the PICTURE). Two cheap
+    passes: grab the frame, loop it to duration."""
+    png = out.with_suffix(".png")
+    try:
+        _run(["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, at):.3f}",
+              "-i", src, "-frames:v", "1", str(png)])
+    except RuntimeError as e:
+        print(f"freeze: no frame at {at:.1f}s ({str(e)[:100]})")
+        return False
+    if not png.exists() or png.stat().st_size < 500:
+        print(f"freeze: no frame at {at:.1f}s")
+        return False
+    fps = max(1.0, float(info.get("fps", 30.0)))
+    try:
+        _run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-framerate",
+              f"{fps:.3f}", "-t", f"{d:.3f}", "-i", str(png),
+              "-vf", "setsar=1,format=yuv420p",
+              "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+              "-an", str(out)])
+    except RuntimeError as e:
+        print(f"freeze: encode failed ({str(e)[:100]})")
+        return False
+    return out.exists() and out.stat().st_size > 1000
+
+
 def gather_broll(items: list, workdir: pathlib.Path, info: dict,
                  words: list = None) -> dict:
     """Resolve each B-roll item to an overlay clip.
@@ -391,13 +420,82 @@ def render(source: str, plan: dict, words: list, out_path: str,
     # skill rule #1: never slice through a spoken word
     cuts = timeline.snap_to_words(plan.get("cuts") or [], words)
     cuts = timeline.normalize(dur, cuts)
-    segs = timeline.kept_segments(dur, cuts)
-    if not segs:                                   # pathological: everything cut
+    # motion tools: shared mapper (cuts + ramps + xfade seams) — same
+    # helper the /srt and /audio exports use, so everything agrees
+    XFADE = {"fade": "fade", "wipe": "wipeleft", "flash": "fadewhite"}
+    mapper, trans = timeline.planner_mapper(plan, dur, cuts)
+    fade = mapper.fade
+    segs = mapper.segs
+    if not segs:                          # pathological: everything cut
         segs = [(0.0, dur)]
-        cuts = []
-    map_t = timeline.make_mapper(cuts)
-    out_dur = sum(e - s for s, e in segs)
+        cuts, fade, trans = [], 0.0, "none"
+        mapper = timeline.Mapper(dur, [], [], 0.0)
+    ramps = mapper.ramps
+    map_t = mapper.map
+    out_dur = mapper.out_dur
     workdir.mkdir(parents=True, exist_ok=True)
+
+    # ── motion/look tools parsed from the plan (all times SOURCE→output) ──
+    zooms = []                       # (so, eo, amount) punch-in windows
+    for z in plan.get("zooms") or []:
+        if not isinstance(z, dict):
+            continue
+        try:
+            at, zd = float(z["at"]), float(z.get("dur", 2.0))
+            amt = max(1.06, min(1.30, float(z.get("amount", 1.15))))
+        except (TypeError, ValueError):
+            continue
+        so, eo = mapper.map(at), mapper.map(at + zd)
+        if eo - so >= 0.4 and len(zooms) < 5:
+            zooms.append((so, eo, amt))
+    bwm = []                           # (so, eo) B&W moments
+    for b in plan.get("bw") or []:
+        if not isinstance(b, dict):
+            continue
+        try:
+            at, bd = float(b["at"]), float(b.get("dur", 3.0))
+        except (TypeError, ValueError):
+            continue
+        so, eo = mapper.map(at), mapper.map(at + bd)
+        if eo - so >= 0.4 and len(bwm) < 4:
+            bwm.append((so, eo))
+    callouts = []                      # big-number pop-ins (ASS)
+    for c in plan.get("callouts") or []:
+        if not isinstance(c, dict) or not str(c.get("text", "")).strip():
+            continue
+        try:
+            at = float(c["at"])
+            cd = float(c.get("dur", 2.5))
+        except (TypeError, ValueError):
+            continue
+        so = mapper.map(at)
+        if len(callouts) >= 3:
+            break
+        callouts.append({"at": so,
+                         "dur": max(0.8, mapper.map(at + cd) - so),
+                         "text": str(c["text"])[:18],
+                         "sub": str(c.get("sub", ""))[:20]})
+    freeze_items = []                  # (so, eo, clip-path)
+    for k, fz in enumerate(plan.get("freezes") or []):
+        if not isinstance(fz, dict) or k >= 3:
+            continue
+        try:
+            at = float(fz["at"])
+            fd = max(0.5, min(4.0, float(fz.get("dur", 1.5))))
+        except (TypeError, ValueError):
+            continue
+        if at < 0.5 or at > dur - 0.5:
+            continue
+        fdir = workdir / "freeze" / str(k)
+        fdir.mkdir(parents=True, exist_ok=True)
+        clip = fdir / "fz.mp4"
+        if build_freeze_clip(source, at, fd,
+                             dict(info, w=TW, h=TH), clip):
+            freeze_items.append((mapper.map(at), mapper.map(at + fd),
+                                 str(clip)))
+    grain = bool(plan.get("grain"))
+    vignette = bool(plan.get("vignette"))
+    progress = bool(plan.get("progress"))
 
     # ── B-roll: stock video → stock photo → real footage only ─────────────
     # (harvested/clipped at CANVAS dims so overlays cover the output frame)
@@ -409,7 +507,7 @@ def render(source: str, plan: dict, words: list, out_path: str,
                          words=words)
 
     # ── captions + title (output timeline) ──────────────────────────────────
-    words_out = words_to_output(words, cuts)
+    words_out = words_to_output(words, cuts, mapper=mapper)
     cap = plan.get("captions")
     title = plan.get("title")
     if title:                       # plan times are SOURCE — map them
@@ -465,7 +563,8 @@ def render(source: str, plan: dict, words: list, out_path: str,
     # canvas speaks for itself (page + yellow sweep + PiP)
     card_statements = [st for j, st in enumerate(statements)
                        if j not in stmt_bg]
-    if (cap and cap.get("enabled") and words_out) or title or card_statements:
+    if (cap and cap.get("enabled") and words_out) or title or \
+            card_statements or callouts:
         # custom Google Font → install once, libass loads it via fontsdir
         if cap and cap.get("font"):
             got = ensure_font(cap["font"], workdir / "fonts")
@@ -475,7 +574,8 @@ def render(source: str, plan: dict, words: list, out_path: str,
         ass_path = workdir / "captions.ass"
         ass_path.write_text(build_ass(words_out, cap, title,
                                       TW, TH, out_dur,
-                                      statements=card_statements))
+                                      statements=card_statements,
+                                      callouts=callouts))
 
     # ── inputs: 0 = source, 1..n = broll clips, statement shots, then music ──
     inputs = ["-i", source]
@@ -488,6 +588,10 @@ def render(source: str, plan: dict, words: list, out_path: str,
                                     start=len(clip_ids) + 1):
         stmt_ids[j] = idx
         inputs += ["-i", clip]
+    freeze_ids = []
+    for _, _, clip in freeze_items:
+        freeze_ids.append(len(inputs) // 2)
+        inputs += ["-i", clip]
     music_idx = None
     if music_path and os.path.exists(music_path) and \
             (plan.get("music") or {}).get("track") == "ambient":
@@ -496,18 +600,72 @@ def render(source: str, plan: dict, words: list, out_path: str,
 
     parts, labels = [], []
 
-    # cut → concat (video+audio per kept segment)
-    for k, (s, e) in enumerate(segs):
-        parts.append(f"[0:v]trim=start={s:.3f}:end={e:.3f},"
-                     f"setpts=PTS-STARTPTS[v{k}]")
-        parts.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},"
-                     f"asetpts=PTS-STARTPTS[a{k}]"
-                     if info["has_audio"] else
-                     f"anullsrc=r=44100:cl=stereo,atrim=duration={e - s:.3f}[a{k}]")
-        labels.append((f"[v{k}]", f"[a{k}]"))
-    # concat needs SEGMENT order: [v0][a0][v1][a1]... (not videos then audios)
-    cat_in = "".join(f"{v}{a}" for v, a in labels)
-    parts.append(f"{cat_in}concat=n={len(labels)}:v=1:a=1[vc][ac]")
+    # ── segments: trim pieces (SPEED RAMPS split kept ranges) → per-segment
+    #    streams → concat (hard cuts) or xfade/acrossfade (transitions) ─────
+    pieces = mapper.pieces()
+    seglens = [sum((b - a) / rt for a, b, rt in ps) for ps in pieces]
+    for k, ps in enumerate(pieces):
+        vchain, achain = [], []
+        for j, (a, b, rt) in enumerate(ps):
+            v = f"trim=start={a:.3f}:end={b:.3f},setpts="
+            if rt > 1.001:
+                # ramped piece: shorter PTS + fps normalize so concat/xfade
+                # see a constant frame rate (speech sped up to match picture)
+                v += (f"(PTS-STARTPTS)/{rt:.3f},"
+                      f"fps={info['fps']:.3f}")
+            else:
+                v += "PTS-STARTPTS"
+            vchain.append(v)
+            if info["has_audio"]:
+                a = (f"atrim=start={a:.3f}:end={b:.3f},"
+                     f"asetpts=(PTS-STARTPTS)")
+            else:
+                a = (f"anullsrc=r=44100:cl=stereo,"
+                     f"atrim=duration={b - a:.3f},asetpts=(PTS-STARTPTS)")
+            if rt > 1.001:
+                a += f",atempo={rt:.3f}"      # ≤2.0 — single atempo op
+            achain.append(a)
+        if len(ps) == 1:
+            # settb=AVTB: xfade dies on timebase mismatches (the fps filter
+            # on ramped pieces rescales TB to 1/1000000 vs source 1/15360)
+            parts.append(f"[0:v]{vchain[0]},settb=AVTB[sv{k}]")
+            parts.append(f"[0:a]{achain[0]},asettb=AVTB[sa{k}]")
+        else:
+            vin, ain = [], []
+            for j in range(len(ps)):
+                parts.append(f"[0:v]{vchain[j]}[pv{k}_{j}]")
+                parts.append(f"[0:a]{achain[j]}[pa{k}_{j}]")
+                vin.append(f"[pv{k}_{j}]")
+                ain.append(f"[pa{k}_{j}]")
+            # concat needs SEGMENT order: [v0][a0][v1][a1]...
+            cat = "".join(v + a for v, a in zip(vin, ain))
+            parts.append(f"{cat}concat=n={len(ps)}:v=1:a=1[cv{k}][ca{k}]")
+            parts.append(f"[cv{k}]settb=AVTB[sv{k}]")
+            parts.append(f"[ca{k}]asettb=AVTB[sa{k}]")
+
+    nseg = len(pieces)
+    if fade > 0 and nseg > 1:
+        # TRANSITIONS: chain xfade across seams — each seam shortens the
+        # output by `fade`, and everything after it shifts back by k*fade
+        # (the Mapper already accounted this for every overlay/caption time)
+        xname = XFADE[trans]
+        acc = 0.0                                  # pre-xfade length so far
+        for k in range(1, nseg):
+            acc += seglens[k - 1]
+            off = acc - k * fade                   # seam start in acc output
+            sv = "[sv0]" if k == 1 else f"[xf{k - 1}]"
+            sa = "[sa0]" if k == 1 else f"[xa{k - 1}]"
+            parts.append(f"{sv}[sv{k}]xfade=transition={xname}:"
+                         f"duration={fade}:offset={off:.3f}"
+                         f"{'[vc]' if k == nseg - 1 else f'[xf{k}]'}")
+            parts.append(f"{sa}[sa{k}]acrossfade=d={fade}:c1=tri:c2=tri"
+                         f"{'[ac]' if k == nseg - 1 else f'[xa{k}]'}")
+    elif nseg == 1:
+        parts.append("[sv0]null[vc]")
+        parts.append("[sa0]anull[ac]")
+    else:
+        cat = "".join(f"[sv{k}][sa{k}]" for k in range(nseg))
+        parts.append(f"{cat}concat=n={nseg}:v=1:a=1[vc][ac]")
 
     # ── PiP windows: page shots, quote canvases AND footage b-roll shrink
     #    the source into a rounded top-right box — you're never gone ────────
@@ -534,11 +692,26 @@ def render(source: str, plan: dict, words: list, out_path: str,
         parts.append("[cbg][cfg]overlay=(W-w)/2:(H-h)/2:format=auto[vbase]")
     else:
         parts.append("[vc]null[vbase]")
+    # ── PUNCH-IN ZOOM: a scaled copy of the base, overlaid only during its
+    #    window — an instant push-in on an emphasis beat ────────────────────
+    vbase = "[vbase]"
+    if zooms:
+        zin = "".join(f"[zb{i}]" for i in range(len(zooms)))
+        parts.append(f"[vbase]split={len(zooms) + 1}[zbase]{zin}")
+        zc = "[zbase]"
+        for i, (so, eo, amt) in enumerate(zooms):
+            a = round(amt, 3)
+            parts.append(f"[zb{i}]scale=iw*{a}:ih*{a}:flags=bilinear,"
+                         f"crop={TW}:{TH}:(iw-ow)/2:(ih-oh)/2[zc{i}]")
+            parts.append(f"{zc}[zc{i}]overlay=0:0:"
+                         f"enable='between(t,{so:.3f},{eo:.3f})'[zo{i}]")
+            zc = f"[zo{i}]"
+        vbase = f"[zo{len(zooms) - 1}]"
     # one split copy per PiP window + the base the overlay chain reads
-    base = "[vbase]"
+    base = vbase
     if windows:
         splits = "".join(f"[pp{k}]" for k in range(len(windows)))
-        parts.append(f"[vbase]split={len(windows) + 1}[bg0]{splits}")
+        parts.append(f"{vbase}split={len(windows) + 1}[bg0]{splits}")
         base = "[bg0]"
     cur = base
 
@@ -569,6 +742,16 @@ def render(source: str, plan: dict, words: list, out_path: str,
         parts.append(f"{cur}[sb{j}]overlay=0:0:"
                      f"enable='between(t,{so:.3f},{eo:.3f})'[sv{j}]")
         cur = f"[sv{j}]"
+
+    # ── FREEZE FRAMES: picture holds on the beat while narration runs ─────
+    for i, (so, eo, clip) in enumerate(freeze_items):
+        if eo - so < 0.4:
+            continue
+        parts.append(f"[{freeze_ids[i]}:v]setpts=PTS-STARTPTS+{so:.3f}/TB"
+                     f"[fz{i}]")
+        parts.append(f"{cur}[fz{i}]overlay=0:0:"
+                     f"enable='between(t,{so:.3f},{eo:.3f})'[fv{i}]")
+        cur = f"[fv{i}]"
 
     # ── text-card statements dim the frame; screenshot canvases stay bright ─
     for j, st in enumerate(statements):
@@ -608,6 +791,41 @@ def render(source: str, plan: dict, words: list, out_path: str,
                          f"enable='between(t,{so:.3f},{eo:.3f})'[ps{k}]")
             cur = f"[ps{k}]"
 
+    # ── LOOK TOOLS: B&W moment → grain → vignette → progress bar ───────────
+    # (after PiP so the whole visible frame shifts together; captions stay
+    #  in color on top — they're the accent layer)
+    for i, (so, eo) in enumerate(bwm):
+        parts.append(f"{cur}hue=s=0:enable='between(t,{so:.3f},{eo:.3f})'"
+                     f"[bw{i}]")
+        cur = f"[bw{i}]"
+    look = []
+    if vignette:
+        look.append("vignette=angle=PI/4.5")
+    if grain:
+        look.append("noise=alls=7:allf=t+u")
+    if look:
+        parts.append(f"{cur}{','.join(look)}[look]")
+        cur = "[look]"
+    if progress and out_dur > 3:
+        acc = str((cap or {}).get("color", "#FFD54A"))
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", acc):
+            acc = "#FFD54A"
+        th = max(4, round(min(TW, TH) * 0.007))
+        # drawbox expressions evaluate at INIT only (verified on ffmpeg 9),
+        # so the growing bar is N static slices revealed by enable windows —
+        # the same stepped pattern the quote highlighter sweep uses.
+        N = 40
+        sl = max(1, TW // N)
+        for i in range(N):
+            x = i * sl
+            wsl = min(sl, TW - x)
+            t0 = (i / N) * out_dur
+            nxt = "[prog]" if i == N - 1 else f"[pg{i}]"
+            parts.append(f"{cur}drawbox=x={x}:y={TH - th}:w={wsl}:h={th}:"
+                         f"color=0x{acc[1:]}@0.92:t=fill:"
+                         f"enable='gte(t,{t0:.3f})'{nxt}")
+            cur = nxt
+
     # ── captions / title burn-in ─────────────────────────────────────────────
     if ass_path:
         fd = f":fontsdir='{_esc(fontsdir)}'" if fontsdir else ""
@@ -615,15 +833,20 @@ def render(source: str, plan: dict, words: list, out_path: str,
     else:
         parts.append(f"{cur}null[vout]")
 
-    # ── audio: narration (+ ducked music) ──────────────────────────────────
+    # ── audio: narration (+ music, DUCKED under speech) ─────────────────────
     parts.append(f"[ac]aformat=sample_rates=44100:channel_layouts=stereo[narr]")
     if music_idx is not None:
         vol = float((plan.get("music") or {}).get("volume", 0.15))
         parts.append(
             f"[{music_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
             f"volume={vol:.3f},atrim=duration={out_dur:.3f},"
-            f"asetpts=PTS-STARTPTS[bgm]")
-        parts.append("[narr][bgm]amix=inputs=2:duration=first:normalize=0[aout]")
+            f"asetpts=PTS-STARTPTS[bgm0]")
+        # DUCKING: the bed drops whenever the narrator speaks — music
+        # breathes with the voice instead of sitting flat under it
+        parts.append("[narr]asplit=2[n1][n2]")
+        parts.append("[bgm0][n2]sidechaincompress=threshold=0.035:ratio=12:"
+                     "attack=15:release=450[bgm]")
+        parts.append("[n1][bgm]amix=inputs=2:duration=first:normalize=0[aout]")
     else:
         parts.append("[narr]anull[aout]")
 
@@ -635,7 +858,10 @@ def render(source: str, plan: dict, words: list, out_path: str,
             "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             out_path])
     print(f"render: {dur:.1f}s -> {out_dur:.1f}s "
-          f"({len(cuts)} cuts, {len(clips)} b-roll, "
+          f"({len(cuts)} cuts, {len(ramps)} ramps"
+          f"{', ' + trans if fade else ''}, {len(clips)} b-roll, "
+          f"{len(zooms)} zoom, {len(freeze_items)} freeze, "
+          f"{len(callouts)} callout, "
           f"{'captions' if ass_path else 'no captions'}, "
           f"{'music' if music_idx is not None else 'no music'})")
     if on_progress:
@@ -650,6 +876,113 @@ def render(source: str, plan: dict, words: list, out_path: str,
     return {"source_dur": round(dur, 2), "out_dur": round(out_dur, 2),
             "removed": round(dur - out_dur, 2), "cuts": len(cuts),
             "broll": len(clips), "size_mb": round(size_mb, 2)}
+
+
+def export_audio(source: str, plan: dict, words: list, out_path: str) -> dict:
+    """/audio — narration only, EDITED like the video (cuts + speed ramps),
+    mp3. Shares timeline.planner_mapper with render(), so the audio timing
+    matches the picture exactly."""
+    info = probe(source)
+    dur = info["dur"]
+    cuts = timeline.normalize(dur, timeline.snap_to_words(plan.get("cuts") or [],
+                                                          words))
+    mapper, _ = timeline.planner_mapper(plan, dur, cuts)
+    pieces = mapper.pieces() or [[(0.0, dur, 1.0)]]
+    parts, labels = [], []
+    for k, ps in enumerate(pieces):
+        if len(ps) == 1:
+            a, b, rt = ps[0]
+            parts.append(f"{_achain(info, a, b, rt)}[as{k}]")
+        else:
+            labs = []
+            for j, (a, b, rt) in enumerate(ps):
+                parts.append(f"{_achain(info, a, b, rt)}[ap{k}_{j}]")
+                labs.append(f"[ap{k}_{j}]")
+            parts.append("".join(labs) +
+                         f"concat=n={len(ps)}:v=0:a=1[as{k}]")
+        labels.append(f"[as{k}]")
+    if mapper.fade and len(labels) > 1:
+        # same seam math as the render's acrossfade chain: each transition
+        # shortens the audio by `fade`, keeping picture and sound in sync
+        for k in range(1, len(labels)):
+            src_ = labels[0] if k == 1 else f"[xa{k - 1}]"
+            dst = "[aout]" if k == len(labels) - 1 else f"[xa{k}]"
+            parts.append(f"{src_}{labels[k]}acrossfade=d={mapper.fade}:"
+                         f"c1=tri:c2=tri{dst}")
+    else:
+        parts.append("".join(labels) + f"concat=n={len(labels)}:v=0:a=1[aout]")
+    pathlib.Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    _run(["ffmpeg", "-y", "-v", "error", "-i", source,
+          "-filter_complex", ";\n".join(parts), "-map", "[aout]",
+          "-c:a", "libmp3lame", "-q:a", "3", out_path])
+    return {"duration": mapper.out_dur,
+            "size_mb": round(os.path.getsize(out_path) / 1_048_576, 2)}
+
+
+def _achain(info: dict, a: float, b: float, rt: float) -> str:
+    """one piece of edited narration: trim (or silence) + optional atempo"""
+    if info["has_audio"]:
+        c = f"[0:a]atrim=start={a:.3f}:end={b:.3f},asetpts=(PTS-STARTPTS)"
+        if rt > 1.001:
+            c += f",atempo={rt:.3f}"
+        return c
+    return (f"anullsrc=r=44100:cl=stereo,atrim=duration={(b - a) / rt:.3f},"
+            f"asetpts=PTS-STARTPTS")
+
+
+def build_thumb(source: str, at: float, text: str, workdir: pathlib.Path,
+                out_png: pathlib.Path, font: str = "") -> bool:
+    """/thumb — a real frame from the source with the HOOK line burned on in
+    the caption style (the thumbnail is a frame, never an AI image)."""
+    frame = workdir / "thumb_frame.png"
+    try:
+        _run(["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, at):.3f}",
+              "-i", source, "-frames:v", "1", str(frame)])
+    except RuntimeError as e:
+        print(f"thumb: frame failed ({str(e)[:120]})")
+        return False
+    if not frame.exists() or frame.stat().st_size < 500:
+        return False
+    d = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height", "-of", "json", str(frame)],
+        capture_output=True, text=True, check=True).stdout)["streams"][0]
+    w, h = int(d["width"]), int(d["height"])
+    fam = font or "DejaVu Sans"
+    size = round(min(w, h) * 0.085)
+    words_ = str(text).strip().split()
+    line1 = " ".join(words_[:4]).upper()
+    line2 = " ".join(words_[4:8]).upper()
+    body = line1 + (f"\\N{line2}" if line2 else "")
+    ass = workdir / "thumb.ass"
+    ass.write_text(f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {w}
+PlayResY: {h}
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+YCbCr Matrix: TV.709
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Thumb,{fam},{size},&H00FFFFFF,&H00FFD54A,&H00111111,&H80000000,-1,0,0,0,100,100,1,0,1,{max(5, size // 8)},4,2,40,40,{round(h * 0.14)},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Thumb,,0,0,0,,{body}
+""")
+    fdir = workdir / "thumb_fonts"
+    fdir.mkdir(exist_ok=True)
+    fd = ""
+    if font and ensure_font(font, fdir):
+        fd = f":fontsdir='{_esc(str(fdir))}'"
+    try:
+        _run(["ffmpeg", "-y", "-v", "error", "-i", str(frame),
+              "-vf", f"subtitles='{_esc(str(ass))}'{fd}", str(out_png)])
+    except RuntimeError as e:
+        print(f"thumb: burn failed ({str(e)[:120]})")
+        return False
+    return out_png.exists() and out_png.stat().st_size > 1000
 
 
 if __name__ == "__main__":
