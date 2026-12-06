@@ -124,6 +124,12 @@ def build_ass(words_out: list, captions: dict, title: dict,
     margin_v = round(height * (0.155 if vertical else 0.11))
     cap_color = _hex_to_ass((captions or {}).get("color", "#FFD54A"))
     WHITE = "&H00FFFFFF"
+    # KARAOKE: one event per chunk with \\kf sweep tags — each word starts in
+    # SecondaryColour (white) and FILL-SWEEPS to PrimaryColour (accent) as
+    # it's spoken (libass \\kf semantics proven: secondary -> primary
+    # progressive fill over the tag's duration, sequential per syllable).
+    # Non-karaoke keeps Primary=white with explicit per-word \\c overrides.
+    karaoke = bool((captions or {}).get("karaoke"))
     title_size = round(min(width, height) * 0.105)
     stmt_size = round(min(width, height) * 0.072)
     callout_size = round(min(width, height) * 0.145)
@@ -142,7 +148,7 @@ YCbCr Matrix: TV.709
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Cap,{font},{base},{WHITE},{cap_color},&H00000000,&H7F000000,-1,0,0,0,100,100,0,0,1,{outline},3,2,{margin_h},{margin_h},{margin_v},1
+Style: Cap,{font},{base},{cap_color if karaoke else WHITE},{WHITE if karaoke else cap_color},&H00000000,&H7F000000,-1,0,0,0,100,100,0,0,1,{outline},3,2,{margin_h},{margin_h},{margin_v},1
 Style: Title,{font},{title_size},{WHITE},{WHITE},&H00000000,&H7F000000,-1,0,0,0,100,100,2,0,1,{max(4, title_size // 10)},4,8,{margin_h},{margin_h},{round(height * 0.055)},1
 Style: Statement,{font},{stmt_size},{WHITE},{WHITE},&H00111111,&HA0000000,-1,0,0,0,100,100,1,0,1,{max(4, stmt_size // 14)},6,8,{margin_h},{margin_h},0,1
 Style: Callout,{font},{callout_size},{WHITE},{cap_color},&H00111111,&H7F000000,-1,0,0,0,100,100,1,0,1,{max(5, callout_size // 9)},5,5,{margin_h},{margin_h},{round(height * 0.30)},1
@@ -210,6 +216,27 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             # chunk's first word (overlapping Dialogues stack as double rows)
             limit = chunks[ci + 1][0]["s"] if ci + 1 < len(chunks) else duration
             chunk_end = min(ch[-1]["e"] + 0.15, limit, duration)
+            if karaoke:
+                # ONE event per chunk: \\kf sweep per word — k_i covers the
+                # gap after the previous word plus the word itself, so each
+                # word fills with accent exactly while it's spoken and the
+                # whole caption ends fully filled.
+                start = float(ch[0]["s"])
+                if start >= duration:
+                    break
+                prev_end = start
+                parts = []
+                for w in ch:
+                    k = max(1, round((float(w["e"]) - prev_end) * 100))
+                    prev_end = max(prev_end, float(w["e"]))
+                    word = _safe(w["w"])
+                    if upper:
+                        word = word.upper()
+                    parts.append(f"{{\\kf{k}}}{word}")
+                events.append(
+                    f"Dialogue: 2,{_fmt(start)},{_fmt(chunk_end)},Cap,,"
+                    f"0,0,0,,{' '.join(parts)}")
+                continue
             # one event per word window: full chunk shown, current word accent
             for i, w in enumerate(ch):
                 start = w["s"]

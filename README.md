@@ -40,7 +40,7 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
 |---------|---------|
 | **B-roll footage** | Real stock **video clips and photos** from Pexels, Pixabay, Wikimedia Commons, **NASA video + photos**, **Universal Newsreels / Prelinger** (genuine public-domain 1929–67 "news channel" footage for history & documentary beats), Internet Archive, Openverse — **zero AI-generated imagery, ever**. A shot with no real source simply stays plain footage |
 | **B-roll quality gate** | Dark/blank clips rejected (dark leaders skipped instead), **burned-in watermark/promo text OCR-rejected** — sampled at 15/50/85% across the **whole clip** (the old first-6-seconds sampling missed a watermark at 0:57) — and a **persistent bottom text band** (source subtitles/credits that would clash with our captions) rejects too; results ranked by narration match, topical-title gate on Commons/Archive, paused `401` keys auto-disabled, long queries retried short |
-| **B-roll pacing** | Shots run **5–9 seconds**, auto-spaced ≥3s apart, never clustered — and the hook (first 3s) always stays clean |
+| **B-roll pacing** | Shots run **5–9 seconds** on a **dense cadence — roughly one every 8–15 s** (5–8 shots on a 60–90 s piece), auto-spaced ≥6s apart, never clustered — and the hook (first 3s) always stays clean |
 | **Page shots** | Facts trigger a **live screen-recording of the real source page** (Wikipedia / `*.gov` — allowlisted): headless Chrome loads it, then runs a **PLANNED camera move driven by your narration's own word timings** — hold the headline, eased pan to the passage the words are about, **HOLD while those words are on screen**, and a **yellow highlight on the spoken phrase** (CSS Custom Highlight; falls back to a single smooth glide when no keyword appears on the page) — the "someone is looking this up right now" beat, paced to the script instead of flicked like a Shorts feed. Frames are stitched at their real capture timestamps (smooth even when bursty) and freeze-padded so the clip always covers the window. **Static screenshot + slow drift is the automatic fallback** whenever recording fails (short window, no Chrome, blocked page) — never fatal | $0 |
 | **Bottom-right PiP** | Your video shrinks into a **rounded-corner box in the bottom-right**, lifted clear of the caption zone, and **plays over every B-roll/page window** — you are never fully hidden |
 | **Statement / quote canvas** | Sourced quotes (Wikiquote / Wikipedia, ≥2 shared keywords with your transcript) are shown as a **screenshot of the real quote on its source page**: Chrome text-fragment detection zooms to the exact sentence, then a **yellow highlighter sweeps left→right across it**. Fabricated cards are impossible — any statement that can't be matched to a real provided quote is discarded (never a "—Speaker" text card), and if the planner drops real quotes they're **auto-injected** at non-hook beats |
@@ -62,10 +62,14 @@ keep them rare (most plans use one or two, never all):
 | **Progress bar** | Thin accent bar growing along the bottom for long videos |
 | **Music ducking** | The bed now *breathes*: `sidechaincompress` drops music under the narrator's voice and lifts it in the gaps |
 | **Shared timeline** | One `Mapper` (cuts + ramps + seams) is the single source of truth — render, `/srt` and `/audio` all read it, so subtitles, audio and picture can never drift apart |
+| **SFX layer** | `sfx:true` puts **real sound effects on the edit**: whooshes at every cut seam and quote-card entry, soft hits on callout pop-ins — fetched from Wikimedia Commons CC audio (topical gate keeps out spoken-word clips) with a deterministic synth fallback, mixed low under the voice and *not* ducked. The planner enables it for high-energy pieces, off for calm/serious material |
 
 ### 🅰 Captions & type
 
 - Word-timed burned-in captions with per-word accuracy, chunked `3–7w` per card
+- **Karaoke sweep** (default on): one ASS event per card with `\kf` fill
+  tags — each word fills with the accent colour *as it's spoken*, verified
+  by pixel test (accent grows mid-word, card ends fully filled)
 - Google Fonts families downloaded at render time (Anton, Bebas, Montserrat…)
 - Any `#RRGGBB` caption color; accent-color phrase highlight inside cards
 - Title card optional — **off by default**, per standing choice
@@ -93,17 +97,27 @@ keep them rare (most plans use one or two, never all):
   ✅ Render, 🗑 Cancel — or type anything (*"captions in Anton, lime green"*,
   *"no music"*, *"more b-roll on the facts"*)
 - Failed renders return to *awaiting* with the reason — one tap retries
-- **`/make <topic>`** — no video? It writes the script, narrates it with
-  the voice ring (**Kokoro `am_fenrir`/`af_heart` → edge-tts → Piper**),
+- **`/make <topic> [as a female voice]`** — no video? It writes the script,
+  narrates it with
+  the voice ring (**Kokoro `am_fenrir`/`af_heart` → edge-tts → Piper**;
+  append *as a female/male voice* or `voice=female` to pick),
   builds a real-stock **multi-shot base** (up to two search angles cut
   into an 8-second-shot collage — not one clip looping for a minute) and
   drops into the *same* plan/✅ loop
+- **`/preview`** — fast **low-res draft render** (half canvas, fast preset)
+  so you can approve the cut before spending minutes on full quality
+- **`/shorts [n]`** — splits the video into up to 3 **9:16 clips** at its
+  highest-energy windows (deterministic transcript scoring: questions,
+  numbers, hook words + speech density — no model), each with blurred-fill
+  vertical framing and window-matched captions
 - **`/srt`** — subtitles file, timed to the **edited** cut (ramps and
   transitions included, never drifting from the MP4) · **`/audio`** — the
   narration alone, cut and ramped exactly like the video, as an MP3 ·
   **`/thumb [secs] [headline]`** — a real frame from your video with the
   hook line burned on, ready to upload as a thumbnail
-- **`/undo`** — take back your last change request and re-plan
+- **`/undo [N]`** — take back your last change request (or restore snapshot
+  #N directly, no re-plan round trip) · **`/history`** — numbered plan
+  history (last 12 states)
 - `/new` `/status` `/cancel` `/help`; one active session per chat
 
 ### 🏗 Infrastructure (all $0)
@@ -119,7 +133,12 @@ keep them rare (most plans use one or two, never all):
 
 ### ✅ Post-render visual QA
 
-After every render the finished MP4 is **sampled at 6 checkpoints** — hook,
+Every full render gets **two machine checks before the vision model ever
+looks**: a **deterministic caption edge audit** — sampled frames are
+measured for accent-coloured caption ink inside the bottom 6% of the *real
+output file* (the failure mode QA models most often miss gets flagged with
+timestamps, always) — and then the visual pass: the finished MP4 is
+**sampled at 6 checkpoints** — hook,
 statement canvas, B-roll window, mid-video, ending — and judged twice:
 a **deterministic luma pass** (`signalstats`, catches black/frozen frames
 with no model involved) and a **vision-only model pass** that checks the
@@ -325,12 +344,13 @@ DELIVERABLES
 
 ### Roadmap
 
-- **SFX layer, map tiles, karaoke captions, preview renders,
-  auto-Shorts splitting**
+- **Map tiles (location beats)**, `/qa` re-run on demand, multi-language
+  captions
 
 ## License / ethics
 
 Real material only: stock under free licenses, public-domain archives,
-government pages. No AI imagery, no cloned real people's voices, no scraping
+government pages, Wikimedia Commons sound effects. No AI imagery, no cloned
+real people's voices, no scraping
 behind logins. When you upload synthetic media to YouTube, tick
 "altered/synthetic content".

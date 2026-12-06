@@ -38,8 +38,9 @@ from collections import Counter
 UA = "video-editor-pipeline/1.0 (github asrithreddi7)"
 API_TIMEOUT = 20                       # search/API calls (spec: 10-30s)
 DL_SOCKET = 30                         # per-read socket timeout while downloading
-DL_TIME = {"video": 120, "image": 45}  # wall-clock budget per download
-MAX_BYTES = {"video": 80 * 1024 * 1024, "image": 12 * 1024 * 1024}
+DL_TIME = {"video": 120, "image": 45, "audio": 60}  # wall-clock per download
+MAX_BYTES = {"video": 80 * 1024 * 1024, "image": 12 * 1024 * 1024,
+             "audio": 8 * 1024 * 1024}
 PROVIDER_BUDGET = 120                  # seconds one provider may spend total
 MAX_TRIES = 3                          # download attempts inside one provider
 ARCHIVE_FORMATS = {"MPEG4", "h.264", "512Kb MPEG4", "MPEG4 Mango",
@@ -70,20 +71,29 @@ def _get_json(url: str, headers: dict = None, timeout: int = API_TIMEOUT):
     return json.loads(raw.decode("utf-8", "replace"))
 
 
-def _sniff(head: bytes):
-    """(kind, ext) from magic bytes, or None if not a media type we accept."""
+def _sniff(head: bytes, expect: str = ""):
+    """(kind, ext) from magic bytes, or None if not a media type we accept.
+
+    With expect="audio", containers that carry BOTH audio and video (ogg)
+    count as audio; wav/flac are recognised only there (they'd never appear
+    in the video/image paths anyway)."""
     if len(head) >= 12 and head[:3] == b"\x00\x00\x00" and head[4:8] == b"ftyp":
         return "video", ".mp4"
     if head[:4] == b"\x1a\x45\xdf\xa3":
         return "video", ".webm"
-    if head[:4] == b"OggS":                      # Commons video/ogg
-        return "video", ".ogv"
+    if head[:4] == b"OggS":                      # Commons video/ogg or audio
+        return ("audio", ".ogg") if expect == "audio" else ("video", ".ogv")
     if head[:3] == b"\xff\xd8\xff":
         return "image", ".jpg"
     if head[:8] == b"\x89PNG\r\n\x1a\n":
         return "image", ".jpg"
-    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
-        return "image", ".jpg"
+    if head[:4] == b"RIFF" and len(head) >= 12:
+        if head[8:12] == b"WAVE":
+            return "audio", ".wav"
+        if head[8:12] == b"WEBP":
+            return "image", ".jpg"
+    if head[:4] == b"fLaC":
+        return "audio", ".flac"
     return None
 
 
@@ -120,7 +130,7 @@ def _fetch_media(url: str, tmp: pathlib.Path, expect: str,
                     if ext is None and len(head) < 16:
                         head += chunk[:16 - len(head)]
                     if ext is None and len(head) >= 16:
-                        hit = _sniff(bytes(head))
+                        hit = _sniff(bytes(head), expect)
                         if hit is None:
                             raise RuntimeError(
                                 f"not media: {bytes(head[:16])!r}")
@@ -130,7 +140,7 @@ def _fetch_media(url: str, tmp: pathlib.Path, expect: str,
                         ext = hit[1]
                     f.write(chunk)
         if ext is None:                          # tiny file — sniff what we got
-            hit = _sniff(bytes(head))
+            hit = _sniff(bytes(head), expect)
             if hit is None:
                 raise RuntimeError(f"not media (short): {bytes(head[:16])!r}")
             if hit[0] != expect:
@@ -382,7 +392,8 @@ def _pixabay_video(query: str, workdir: pathlib.Path):
 
 def _commons_search(query: str, kind: str):
     """Yield (page_title, imageinfo) from a Commons filetype: search."""
-    filetype = "filetype:video " if kind == "video" else "filetype:bitmap "
+    filetype = {"video": "filetype:video ",
+                "audio": "filetype:audio "}.get(kind, "filetype:bitmap ")
     url = ("https://commons.wikimedia.org/w/api.php?action=query&format=json"
            "&generator=search&gsrnamespace=6&gsrlimit=8&prop=imageinfo"
            "&iiprop=" + urllib.parse.quote("url|mime|size")
@@ -422,6 +433,104 @@ def _commons_video(query: str, workdir: pathlib.Path):
                     "source": "Wikimedia Commons", "credit": title}
         if tries >= MAX_TRIES:
             break
+    return None
+
+
+SFX_QUERIES = {
+    "whoosh": ["whoosh", "swoosh effect", "swipe sound effect",
+               "whoosh sound effect"],
+    "hit": ["dull thud", "deep hit gravity", "impact boom sound effect",
+            "cinematic hit sound effect"],
+}
+SFX_TITLE_OK = {
+    "whoosh": ("whoosh", "swoosh", "swish", "swipe", "swoosh", "transition",
+               "wind gust"),
+    "hit": ("hit", "thud", "impact", "boom", "bang", "slam", "punch",
+            "drum"),
+}
+SFX_LEN = {"whoosh": 1.6, "hit": 1.2}
+
+
+def find_sfx(kind: str, workdir: pathlib.Path) -> str | None:
+    """A short SFX stem for cut seams ("whoosh") / pop-ins ("hit").
+
+    1. REAL free audio first: Wikimedia Commons CC files (filetype:audio).
+    2. If none download/normalise cleanly, a deterministic ffmpeg synth
+       (noise sweep / low thud) — pure code, never AI, never fatal.
+    Returns a 44.1 kHz stereo wav path (trimmed + levelled) or None."""
+    kind = kind if kind in SFX_QUERIES else "whoosh"
+    workdir = pathlib.Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    out = workdir / f"sfx_{kind}.wav"
+    if out.exists() and out.stat().st_size > 20000:
+        return str(out)
+    lim = SFX_LEN[kind]
+
+    def _norm(src: str) -> bool:
+        """trim + steady level + click-free edges -> out"""
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", src,
+             "-af", f"atrim=duration={lim:.2f},"
+                    "aformat=sample_rates=44100:channel_layouts=stereo,"
+                    "dynaudnorm=g=7:f=200,afade=t=out:st="
+                    f"{max(0.0, lim - 0.18):.2f}:d=0.18",
+             "-c:a", "pcm_s16le", str(out)],
+            capture_output=True, text=True, timeout=60)
+        return r.returncode == 0 and out.exists() and out.stat().st_size > 20000
+
+    for q in SFX_QUERIES[kind]:
+        for title, ii in _commons_search(q, "audio"):
+            url = ii.get("url")
+            if not url:
+                continue
+            # topical gate: Commons audio search matches spoken words too
+            # ("a recording of the word swoosh") — only real effect files.
+            # Wiktionary pronunciations (LL-Q*) are people SAYING the word.
+            tl = title.lower()
+            if "ll-q" in tl or "wiktionary" in tl:
+                continue
+            if not any(t in tl for t in SFX_TITLE_OK[kind]):
+                continue
+            try:
+                if int(ii.get("size") or 0) > MAX_BYTES["audio"]:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            raw = _grab(url, workdir, "sfx_" + kind, "audio")
+            if raw and _norm(raw):
+                try:
+                    pathlib.Path(raw).unlink()
+                except OSError:
+                    pass
+                print(f"media: SFX {kind}: real Commons file {title[:60]!r}")
+                return str(out)
+            if raw:
+                try:
+                    pathlib.Path(raw).unlink()
+                except OSError:
+                    pass
+
+    # ── deterministic synth fallback (still $0, still no AI) ──────────────
+    if kind == "whoosh":
+        af = ("anoisesrc=colour=pink:duration=1.0:amplitude=0.8,"
+              "volume=eval=frame:volume='if(lt(t,0.45),t/0.45,"
+              "max(0,(1.0-(t-0.45)/0.55)))',lowpass=f=2600")
+    else:
+        af = ("sine=frequency=88:duration=0.6,"
+              "volume=eval=frame:volume='exp(-6.0*t)',"
+              "aformat=sample_rates=44100")
+    r = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", af,
+         "-af", f"atrim=duration={lim:.2f},"
+                "aformat=sample_rates=44100:channel_layouts=stereo,"
+                "afade=t=out:st="
+                f"{max(0.0, lim - 0.18):.2f}:d=0.18",
+         "-c:a", "pcm_s16le", str(out)],
+        capture_output=True, text=True, timeout=60)
+    if r.returncode == 0 and out.exists() and out.stat().st_size > 20000:
+        print(f"media: SFX {kind}: synthesized (no Commons match)")
+        return str(out)
+    print(f"media: SFX {kind} unavailable: {r.stderr[:140]}")
     return None
 
 

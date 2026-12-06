@@ -45,14 +45,20 @@ HELP = (
     "• Reply in plain English to change it — as many rounds as you like, "
     "even after a render (then tap ✅ to render the new version)\n"
     "• ✅ Render it → finished MP4 comes back here\n"
-    "• `/make <topic>` → no video? I write the script, narrate it and "
-    "build a plan from REAL footage — then you ✅\n"
+    "• `/make <topic> [as a female voice]` → no video? I write the script, "
+    "narrate it (pick the voice) and build a plan from REAL footage — then "
+    "you ✅\n"
+    "• `/preview` → fast low-res DRAFT of the plan so you can approve the "
+    "cut before the final render\n"
+    "• `/shorts [n]` → split this video into n (≤3) vertical 9:16 clips at "
+    "its highest-energy moments\n"
     "• `/srt` → subtitles file (edit-timed) · `/audio` → the narration, "
     "cut like the video · `/thumb [secs] [text]` → thumbnail frame\n"
-    "• `/undo` → take back your last change request\n"
+    "• `/undo [N]` → take back your last change (or restore #N) · "
+    "`/history` → numbered plan history\n"
     "• 🗑 cancel → throw the session away\n\n"
-    "Commands: /make  /srt  /audio  /thumb  /undo  /new  /status  "
-    "/cancel  /help"
+    "Commands: /make  /preview  /shorts  /srt  /audio  /thumb  /undo  "
+    "/history  /new  /status  /cancel  /help"
 )
 
 MAKE_SYSTEM = (
@@ -163,6 +169,15 @@ def plan_markup(sess: dict = None):
         {"text": "orig", "callback_data": "ed:fmt:source"},
     ])
     return tg.keyboard(rows)
+
+
+def record_plan(sess: dict) -> None:
+    """Snapshot (instructions, plan) after every plan change — powers
+    /history and /undo N. Keeps the last 12 entries."""
+    h = sess.setdefault("history", [])
+    h.append({"instructions": list(sess.get("instructions") or []),
+              "plan": sess.get("plan"), "at": time.time()})
+    del h[:-12]
 
 
 def push_plan_message(sess: dict, chat_id: int) -> None:
@@ -276,6 +291,7 @@ def handle_video(msg: dict, chat_id: int) -> None:
         "created": time.time(),
         "updated": time.time(),
     }
+    record_plan(sess)
     state.save_session(chat_id, sess)
     push_plan_message(sess, chat_id)
     state.save_session(chat_id, sess)
@@ -283,7 +299,7 @@ def handle_video(msg: dict, chat_id: int) -> None:
     print(f"plan sent for {name}")
 
 
-def handle_make(topic: str, chat_id: int) -> None:
+def handle_make(topic: str, chat_id: int, voice: str = None) -> None:
     """/make <topic> — topic IN, ordinary session OUT.
 
     script (LLM ring) → narration (Kokoro → edge-tts → Piper) → Whisper
@@ -343,7 +359,7 @@ def handle_make(topic: str, chat_id: int) -> None:
                                         f"{last or 'unknown'} — send "
                                         "/make again"})
         return
-    g = str(data.get("voice") or "male").lower()
+    g = str(voice or data.get("voice") or "male").lower()
     voice = "af_heart" if (g.startswith("f") or g.startswith("af")) \
         else "am_fenrir"
     slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")[:40] \
@@ -542,6 +558,7 @@ def handle_make(topic: str, chat_id: int) -> None:
         "created": time.time(),
         "updated": time.time(),
     }
+    record_plan(sess)
     state.save_session(chat_id, sess)
     push_plan_message(sess, chat_id)
     state.save_session(chat_id, sess)
@@ -665,24 +682,142 @@ def handle_text(msg: dict, chat_id: int) -> None:
     if text.startswith("/make"):
         parts = re.split(r"\s+", text, maxsplit=1)
         topic = parts[1].strip() if len(parts) > 1 else ""   # /make@Bot t
+        # VOICE PICK: "/make <topic> as a female voice" / "voice=female"
+        vpick = None
+        m = re.search(r"\s+voice\s*=\s*(female|male)\s*$", topic, re.I)
+        if not m:
+            m = re.search(r"[\s,]+(?:as|with|in)\s+(?:a\s+|an\s+)?"
+                          r"(female|male|woman|man|girl|boy)"
+                          r"\s*(?:voice|tone|voiceover)?\s*$",
+                          topic, re.I)
+        if m:
+            vpick = ("female" if m.group(1).lower()
+                     in ("female", "woman", "girl") else "male")
+            topic = topic[:m.start()].strip(" ,.-")
         if not topic:
             tg.call("sendMessage", {"chat_id": chat_id, "text":
-                                    "usage: `/make <topic>`\n\n"
+                                    "usage: `/make <topic> [as a "
+                                    "female/male voice]`\n\n"
                                     "e.g. `/make the 1958 Greenland "
-                                    "hydrogen bomb` — I write the script, "
-                                    "narrate it and build the plan from "
-                                    "REAL footage",
+                                    "hydrogen bomb as a female voice` — "
+                                    "I write the script, narrate it and "
+                                    "build the plan from REAL footage",
                                     "parse_mode": "Markdown"})
             return
-        handle_make(topic, chat_id)
+        handle_make(topic, chat_id, voice=vpick)
         return
 
-    # ── /undo — take back the last instruction (plans are one conversation;
-    #    a mistyped change shouldn't cost a full re-plan round trip) ─────────
-    if text.startswith("/undo"):
-        if not sess or not sess.get("instructions"):
+    # ── /preview — fast low-res DRAFT of the current plan (approve the cut
+    #    before paying for a full-quality render) ────────────────────────────
+    if text.startswith("/preview"):
+        if not sess:
             tg.call("sendMessage", {"chat_id": chat_id,
-                                    "text": "nothing to undo"})
+                                    "text": "no active session"})
+            return
+        if sess["status"] == "rendering":
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "⏳ still rendering — hold on"})
+            return
+        if sess["status"] == "cancelled" or not sess.get("plan"):
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "no plan yet — send a video "
+                                            "first"})
+            return
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": "👀 DRAFT render — half resolution, "
+                                        "fast…"})
+        do_render(sess, chat_id, preview=True)
+        return
+
+    # ── /shorts [n] — auto-split a rendered video into 9:16 shorts at the
+    #    highest-energy moments (transcript-scored, deterministic) ──────────
+    if text.startswith("/shorts"):
+        if not sess:
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "no active session"})
+            return
+        if sess["status"] == "rendering":
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "⏳ still rendering — hold on"})
+            return
+        words = sess.get("words") or []
+        if not words:
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "no transcript yet — render "
+                                            "once first"})
+            return
+        sp = text.split()
+        try:
+            n = int(sp[1]) if len(sp) > 1 else 2
+        except ValueError:
+            n = 2
+        dur = float(sess.get("duration") or 0)
+        wins = renderv.short_windows(words, dur, n=max(1, min(3, n)))
+        if not wins:
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "too little transcript to "
+                                            "split"})
+            return
+        try:
+            tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+            src = WORK / "source" / sess["name"].replace("/", "_")[:80]
+            if not (src.exists() and src.stat().st_size > 0):
+                src = WORK / "render_src.mp4"
+                tg.download(sess["file_id"], str(src))
+        except Exception as e:                      # noqa: BLE001
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": f"❌ source gone: {str(e)[:140]}"})
+            return
+        cap = (sess.get("plan") or {}).get("captions")
+        for i, (t0, t1) in enumerate(wins, 1):
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": f"✂️ clip {i}/{len(wins)} — "
+                                            f"{fmt_t(t0)} → {fmt_t(t1)}…"})
+            outp = WORK / f"short_{i}.mp4"
+            try:
+                renderv.make_short(str(src), t0, t1, words, outp, WORK,
+                                   cap=cap)
+                tg.call("sendChatAction",
+                        {"chat_id": chat_id, "action": "upload_video"})
+                tg.send_video(chat_id, str(outp),
+                              caption=f"🎞 short {i}/{len(wins)} · "
+                                      f"{fmt_t(t0)}–{fmt_t(t1)} · 9:16")
+            except Exception as e:                  # noqa: BLE001
+                tg.call("sendMessage", {"chat_id": chat_id,
+                                        "text": f"❌ clip {i} failed: "
+                                                f"{str(e)[:140]}"})
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": "✅ shorts sent — caption timing "
+                                        "follows each window"})
+        return
+
+    # ── /history — what happened to this session's plan, numbered ───────────
+    if text.startswith("/history"):
+        h = (sess or {}).get("history") or []
+        if not h:
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "no history yet — it starts "
+                                            "with your first plan"})
+            return
+        rows = []
+        start = max(1, len(h) - 11)
+        for i, ent in enumerate(h[start - 1:], start=start):
+            p = ent.get("plan") or {}
+            n = len(ent.get("instructions") or [])
+            summ = str(p.get("summary") or "plan")[:58]
+            rows.append(f"#{i} · {n} change(s) · {summ}")
+        tg.call("sendMessage", {
+            "chat_id": chat_id,
+            "text": "📜 plan history (oldest first):\n" + "\n".join(rows) +
+                    f"\n\n`/undo N` restores #N",
+            "parse_mode": "Markdown"})
+        return
+
+    # ── /undo [N] — take back the last instruction (or jump to #N) ─────────
+    if text.startswith("/undo"):
+        if not sess:
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "no active session"})
             return
         if sess["status"] == "rendering":
             tg.call("sendMessage", {"chat_id": chat_id,
@@ -694,6 +829,37 @@ def handle_text(msg: dict, chat_id: int) -> None:
             tg.call("sendMessage", {"chat_id": chat_id,
                                     "text": "old session closed — send a "
                                             "new video 📹"})
+            return
+        parts_ = text.split()
+        target = None
+        if len(parts_) > 1 and parts_[1].lstrip("#").isdigit():
+            target = int(parts_[1].lstrip("#"))
+        if target is not None:
+            # restore the SNAPSHOT directly — no planner round trip needed
+            h = sess.get("history") or []
+            if not (1 <= target <= len(h)):
+                tg.call("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": f"no #{target} — /history lists them"})
+                return
+            ent = h[target - 1]
+            sess["instructions"] = list(ent.get("instructions") or [])
+            if ent.get("plan"):
+                sess["plan"] = ent["plan"]
+            sess["status"] = "awaiting"
+            sess["updated"] = time.time()
+            state.save_session(chat_id, sess)
+            state.push(f"history #{target} restored")
+            push_plan_message(sess, chat_id)
+            record_plan(sess)
+            state.save_session(chat_id, sess)
+            tg.call("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"⏪ restored #{target} — tap ✅ to render it"})
+            return
+        if not sess.get("instructions"):
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "nothing to undo"})
             return
         dropped = sess["instructions"].pop()
         sess["status"] = "awaiting"
@@ -711,6 +877,7 @@ def handle_text(msg: dict, chat_id: int) -> None:
                                words=sess.get("words"))
         sess["plan"] = p
         push_plan_message(sess, chat_id)
+        record_plan(sess)
         state.save_session(chat_id, sess)
         state.push("plan updated")
         return
@@ -764,6 +931,7 @@ def handle_text(msg: dict, chat_id: int) -> None:
                            words=sess.get("words"))
     sess["plan"] = p
     push_plan_message(sess, chat_id)
+    record_plan(sess)
     state.save_session(chat_id, sess)
     state.push("plan updated")
 
@@ -848,7 +1016,7 @@ def handle_callback(q: dict, chat_id: int) -> None:
     do_render(sess, chat_id)
 
 
-def do_render(sess: dict, chat_id: int) -> None:
+def do_render(sess: dict, chat_id: int, preview: bool = False) -> None:
     sess["status"] = "rendering"
     sess["updated"] = time.time()
     state.save_session(chat_id, sess)
@@ -873,13 +1041,18 @@ def do_render(sess: dict, chat_id: int) -> None:
                 "text": f"🎞 rendering {pct}% · {fmt_t(elapsed)} elapsed"
                         f" · ~{fmt_t(eta)} left"})
 
-        out = WORK / "edited.mp4"
+        out = WORK / ("preview.mp4" if preview else "edited.mp4")
         stats = renderv.render(str(src), sess["plan"], sess["words"],
                                str(out), WORK, music_path=MUSIC,
-                               on_progress=_prog, notify=_phase)
+                               on_progress=_prog, notify=_phase,
+                               preview=preview)
 
-        cap = (f"✅ {sess['name']} · cut {fmt_t(stats['removed'])} · "
-               f"{stats['size_mb']} MB · {fmt_t(stats['out_dur'])}")
+        if preview:
+            cap = (f"👀 DRAFT {sess['name']} · {fmt_t(stats['out_dur'])} · "
+                   f"low-res — reply with changes, tap ✅ for the final")
+        else:
+            cap = (f"✅ {sess['name']} · cut {fmt_t(stats['removed'])} · "
+                   f"{stats['size_mb']} MB · {fmt_t(stats['out_dur'])}")
         tg.call("sendMessage", {"chat_id": chat_id,
                                 "text": "⬆️ finished — uploading…"})
         tg.call("sendChatAction", {"chat_id": chat_id, "action": "upload_video"})
@@ -890,6 +1063,23 @@ def do_render(sess: dict, chat_id: int) -> None:
         state.save_session(chat_id, sess)
         state.push("render done")
         print(f"delivered: {stats}")
+        # deterministic caption audit (bottom-edge pixel check) — runs
+        # BEFORE the vision QA so a missed caption crop always has a
+        # machine-checked backstop
+        if not preview and stats.get("audit"):
+            try:
+                tg.call("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": "⚠️ caption edge check: accent captions touched "
+                            "the very bottom of the frame near "
+                            + ", ".join(fmt_t(t) for t in stats["audit"][:3])
+                            + " — reply with a change (e.g. “raise the "
+                              "captions higher”) and tap ✅ to re-render."})
+            except Exception as e:          # noqa: BLE001 — notice only
+                print(f"WARN audit notice: {str(e)[:120]}")
+        if preview:
+            print("preview delivered — QA skipped (draft)")
+            return
         # post-render VISUAL QA: sample the finished file, judge it against
         # the plan, tell the user what's wrong — silent when clean.
         try:

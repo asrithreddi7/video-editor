@@ -420,13 +420,19 @@ def _round_alpha(w: int, h: int, r: int) -> str:
 
 def render(source: str, plan: dict, words: list, out_path: str,
            workdir: pathlib.Path, music_path: str = None,
-           on_progress=None, notify=None) -> dict:
+           on_progress=None, notify=None, preview: bool = False) -> dict:
     """on_progress(pct, elapsed, eta) — encode progress (throttled).
-    notify(text) — phase-change messages (B-roll fetching etc)."""
+    notify(text) — phase-change messages (B-roll fetching etc).
+    preview=True → DRAFT render: half-res canvas + fast preset so the
+    cut can be approved before spending minutes on full quality."""
     info = probe(source)
     dur = info["dur"]
     TW, TH = _canvas(info["w"], info["h"],
                      str(plan.get("format") or "source"))
+    if preview:
+        ow = TW
+        TW = min(ow, max(360, (TW // 2) // 2 * 2))
+        TH = max(2, (int(TH * (TW / ow)) // 2) * 2)
     canvas = {"w": TW, "h": TH, "fps": info["fps"], "dur": dur,
               "has_audio": info["has_audio"]}
     # skill rule #1: never slice through a spoken word
@@ -530,6 +536,43 @@ def render(source: str, plan: dict, words: list, out_path: str,
         if st["at"] < out_dur - 0.5:
             statements.append(st)
 
+    # ── SFX placements (planner flag): whooshes at cut seams / quote cards,
+    #    hits on callout pop-ins — mapped to OUTPUT time, min 0.55s apart,
+    #    max 10 (never fatal: no asset → no sfx, render continues) ─────────
+    sfx_places, sfx_src = [], {}
+    if plan.get("sfx"):
+        for c in cuts:
+            t = map_t(c["start"])
+            if 0.05 <= t <= out_dur - 0.3:
+                sfx_places.append((round(t, 3), "whoosh"))
+        for st in statements:
+            if 0.05 <= st["at"] <= out_dur - 0.3:
+                sfx_places.append((round(st["at"], 3), "whoosh"))
+        for co in callouts:
+            if 0.05 <= co["at"] <= out_dur - 0.3:
+                sfx_places.append((round(co["at"], 3), "hit"))
+        sfx_places.sort()
+        tight = []
+        for t, k in sfx_places:
+            if tight and t - tight[-1][0] < 0.55:
+                if k == "hit":              # a pop-in beats a whoosh there
+                    tight[-1] = (t, k)
+                continue
+            tight.append((t, k))
+        sfx_places = tight[:10]
+        sfx_src = {}
+        if sfx_places:
+            try:
+                import media as _sm
+                for kind in sorted({k for _, k in sfx_places}):
+                    p = _sm.find_sfx(kind, workdir / "sfx")
+                    if p:
+                        sfx_src[kind] = p
+                sfx_places = [x for x in sfx_places if x[1] in sfx_src]
+            except Exception as e:         # noqa: BLE001 — sfx is optional
+                print(f"sfx unavailable: {str(e)[:120]}")
+                sfx_places, sfx_src = [], {}
+
     # ── quote SCREENSHOTS: real page, zoomed to the quote + highlighter ────
     stmt_bg = {}                       # statement index -> screenshot clip
     if statements:
@@ -610,6 +653,11 @@ def render(source: str, plan: dict, words: list, out_path: str,
             (plan.get("music") or {}).get("track") == "ambient":
         music_idx = len(inputs) // 2
         inputs += ["-i", music_path]
+    sfx_ids = {}
+    if sfx_places:
+        for kind in sorted(sfx_src):
+            sfx_ids[kind] = len(inputs) // 2
+            inputs += ["-i", sfx_src[kind]]
 
     parts, labels = [], []
 
@@ -846,7 +894,7 @@ def render(source: str, plan: dict, words: list, out_path: str,
     else:
         parts.append(f"{cur}null[vout]")
 
-    # ── audio: narration (+ music, DUCKED under speech) ─────────────────────
+    # ── audio: narration (+ music, DUCKED under speech) (+ sfx on top) ─────
     parts.append(f"[ac]aformat=sample_rates=44100:channel_layouts=stereo[narr]")
     if music_idx is not None:
         vol = float((plan.get("music") or {}).get("volume", 0.15))
@@ -859,14 +907,50 @@ def render(source: str, plan: dict, words: list, out_path: str,
         parts.append("[narr]asplit=2[n1][n2]")
         parts.append("[bgm0][n2]sidechaincompress=threshold=0.035:ratio=12:"
                      "attack=15:release=450[bgm]")
-        parts.append("[n1][bgm]amix=inputs=2:duration=first:normalize=0[aout]")
+        parts.append("[n1][bgm]amix=inputs=2:duration=first:normalize=0[bed]")
     else:
-        parts.append("[narr]anull[aout]")
+        parts.append("[narr]anull[bed]")
+
+    if sfx_places:
+        # each kind summed (per placement: level + delay), then laid over
+        # the bed — NOT ducked: whooshes are cut accents, they'd die under
+        # sidechain compression
+        kind_labels = []
+        for kind, idx in sorted(sfx_ids.items()):
+            uses = [t for t, k in sfx_places if k == kind]
+            if not uses:
+                continue
+            split = "".join(f"[{kind}{j}]" for j in range(len(uses)))
+            parts.append(f"[{idx}:a]asplit={len(uses)}{split}")
+            for j, t in enumerate(uses):
+                lvl = 0.5 if kind == "whoosh" else 0.6
+                parts.append(f"[{kind}{j}]volume={lvl:.2f},"
+                             f"adelay={int(t * 1000)}:all=1"
+                             f"[{kind}p{j}]")
+            labs = "".join(f"[{kind}p{j}]" for j in range(len(uses)))
+            if len(uses) > 1:
+                parts.append(f"{labs}amix=inputs={len(uses)}:"
+                             f"duration=longest:normalize=0[{kind}sum]")
+            else:
+                parts.append(f"{labs}anull[{kind}sum]")
+            kind_labels.append(f"[{kind}sum]")
+        if len(kind_labels) > 1:
+            parts.append("".join(kind_labels) +
+                         f"amix=inputs={len(kind_labels)}:"
+                         "duration=longest:normalize=0[sfxmix]")
+        else:
+            parts.append(f"{kind_labels[0]}anull[sfxmix]")
+        parts.append("[bed][sfxmix]amix=inputs=2:duration=first:"
+                     "normalize=0[aout]")
+    else:
+        parts.append("[bed]anull[aout]")
 
     cmd = (["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs,
             "-filter_complex", ";\n".join(parts),
             "-map", "[vout]", "-map", "[aout]",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+            "-c:v", "libx264",
+            "-preset", "ultrafast" if preview else "veryfast",
+            "-crf", "30" if preview else "21",
             "-c:a", "aac", "-b:a", "128k",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             out_path])
@@ -876,7 +960,8 @@ def render(source: str, plan: dict, words: list, out_path: str,
           f"{len(zooms)} zoom, {len(freeze_items)} freeze, "
           f"{len(callouts)} callout, "
           f"{'captions' if ass_path else 'no captions'}, "
-          f"{'music' if music_idx is not None else 'no music'})")
+          f"{'music' if music_idx is not None else 'no music'}"
+          + (f", {len(sfx_places)} sfx" if sfx_places else "") + ")")
     if on_progress:
         prog = workdir / "ffmpeg_progress.txt"
         errf = workdir / "ffmpeg_stderr.log"
@@ -886,9 +971,20 @@ def render(source: str, plan: dict, words: list, out_path: str,
     else:
         _run(cmd)
     size_mb = os.path.getsize(out_path) / 1_048_576
-    return {"source_dur": round(dur, 2), "out_dur": round(out_dur, 2),
-            "removed": round(dur - out_dur, 2), "cuts": len(cuts),
-            "broll": len(clips), "size_mb": round(size_mb, 2)}
+    stats = {"source_dur": round(dur, 2), "out_dur": round(out_dur, 2),
+             "removed": round(dur - out_dur, 2), "cuts": len(cuts),
+             "broll": len(clips), "size_mb": round(size_mb, 2),
+             "sfx": len(sfx_places)}
+    # ── post-render CAPTION AUDIT: deterministic pixel check on the REAL
+    #    file — accent-colored caption ink must never reach the bottom band
+    #    (a vision model can miss this; measured pixels can't) ──────────────
+    if cap and cap.get("enabled") and words_out and not preview:
+        try:
+            stats["audit"] = caption_audit(out_path, cap.get("color")
+                                            or "#FFD54A", words_out, TW, TH)
+        except Exception as e:              # noqa: BLE001 — audit never fails
+            print(f"caption audit skipped: {str(e)[:120]}")
+    return stats
 
 
 def export_audio(source: str, plan: dict, words: list, out_path: str) -> dict:
@@ -996,6 +1092,156 @@ Dialogue: 0,0:00:00.00,0:00:05.00,Thumb,,0,0,0,,{body}
         print(f"thumb: burn failed ({str(e)[:120]})")
         return False
     return out_png.exists() and out_png.stat().st_size > 1000
+
+
+def caption_audit(path: str, color: str, words_out: list,
+                  w: int, h: int) -> list:
+    """Deterministic post-render check: accent-colored caption ink in the
+    bottom 6% of the REAL output = captions pushed off-frame (QA vision
+    models sometimes miss exactly this). Samples word midpoints across the
+    video; flags when ≥2 sampled frames show the accent colour down there.
+    Returns offending times (empty = clean)."""
+    try:
+        rgb = tuple(int(str(color)[i:i + 2], 16) for i in (1, 3, 5))
+    except (ValueError, IndexError):
+        return []
+    if not words_out:
+        return []
+    picks, step = [], max(1, len(words_out) // 8)
+    for i in range(0, len(words_out), step):
+        wd = words_out[i]
+        t = (float(wd["s"]) + float(wd["e"])) / 2
+        if 0.2 <= t:
+            picks.append(t)
+        if len(picks) >= 8:
+            break
+    bh = max(8, int(h * 0.06))
+    bad = []
+    for t in picks:
+        try:
+            r = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}",
+                 "-i", str(path), "-frames:v", "1",
+                 "-vf", f"crop={w}:{bh}:0:{h - bh}",
+                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                capture_output=True, timeout=30, check=True)
+        except (subprocess.SubprocessError, OSError):
+            continue
+        raw = r.stdout
+        band = len(raw) // 3
+        if not band:
+            continue
+        hits = sum(1 for i in range(0, len(raw) - 2, 3)
+                   if abs(raw[i] - rgb[0]) <= 60
+                   and abs(raw[i + 1] - rgb[1]) <= 60
+                   and abs(raw[i + 2] - rgb[2]) <= 60)
+        if hits >= band * 0.004:
+            bad.append(round(t, 2))
+    return bad if len(bad) >= 2 else []
+
+
+_SHORT_POWER = {
+    "why", "how", "never", "nobody", "secret", "truth", "exposed",
+    "actually", "biggest", "worst", "best", "first", "last", "imagine",
+    "discovered", "banned", "hidden", "mistake", "million", "billion",
+    "everything", "nothing", "impossible", "dangerous", "crazy", "insane",
+    "vanished", "exploded", "collapsed", "exactly", "proof", "warning",
+}
+
+
+def short_windows(words: list, duration: float, n: int = 2,
+                  win: float = 24.0) -> list:
+    """/shorts — pick n non-overlapping candidate windows (15-40s) whose
+    words carry hook energy (questions, numbers, power words) + density.
+    Deterministic, no model needed. Returns [(t0, t1)]."""
+    if not words or duration < 12:
+        return []
+    win = max(15.0, min(win, duration))
+    if duration <= win + 6:
+        return [(0.0, round(duration, 1))]
+    cands, t = [], 0.0
+    while t + win <= duration + 0.01:
+        ww = [w for w in words if t <= float(w.get("s") or 0) < t + win]
+        if len(ww) >= 18:
+            pw = sum(1 for w in ww
+                     if str(w.get("w") or "").strip(".,!?'\"").lower()
+                     in _SHORT_POWER)
+            dg = sum(1 for w in ww if any(c.isdigit()
+                                          for c in str(w.get("w") or "")))
+            q = sum(1 for w in ww if "?" in str(w.get("w") or ""))
+            cands.append((pw * 3 + dg * 2 + q * 4 + len(ww) / 30.0, t))
+        t += 5.0
+    picked = []
+    for sc, t0 in sorted(cands, key=lambda x: (-x[0], x[1])):
+        if len(picked) >= max(1, min(3, n)):
+            break
+        if any(min(t0 + win, p + win) - max(t0, p) > 0.15 * win
+               for p in picked):
+            continue
+        picked.append(t0)
+    return sorted((round(p, 1), round(min(duration, p + win), 1))
+                  for p in picked)
+
+
+def make_short(src: str, t0: float, t1: float, words: list,
+               out: pathlib.Path, workdir: pathlib.Path,
+               cap: dict = None, w: int = 1080, h: int = 1920) -> dict:
+    """Vertical 9:16 repurpose of ONE window of a 16:9 (or any) video:
+    blurred background + fitted centre + word captions for that window +
+    fade-out audio. Real source only, $0, deterministic."""
+    info = probe(src)
+    d = max(2.0, float(t1) - float(t0))
+    workdir.mkdir(parents=True, exist_ok=True)
+    parts = [f"[0:v]trim=start={t0:.3f}:end={t1:.3f},"
+             "setpts=PTS-STARTPTS,split=2[bg][fg]"]
+    parts.append(f"[bg]scale={w}:{h}:force_original_aspect_ratio=increase,"
+                 f"crop={w}:{h},gblur=sigma=22,eq=brightness=-0.08[bbg]")
+    parts.append(f"[fg]scale={w}:{h}:force_original_aspect_ratio=decrease[fgf]")
+    parts.append("[bbg][fgf]overlay=(W-w)/2:(H-h)/2:format=auto[v0]")
+    if info.get("has_audio"):
+        parts.append(f"[0:a]atrim=start={t0:.3f}:end={t1:.3f},"
+                     f"asetpts=PTS-STARTPTS,"
+                     f"afade=t=out:st={max(0.0, d - 0.35):.3f}:d=0.35[a0]")
+    else:
+        parts.append(f"anullsrc=r=44100:cl=stereo,atrim=duration={d:.3f}[a0]")
+
+    win_words = []
+    for wd in words or []:
+        try:
+            s = float(wd["s"]) - t0
+            e = float(wd["e"]) - t0
+        except (TypeError, KeyError, ValueError):
+            continue
+        if e <= 0.05 or s >= d - 0.05:
+            continue
+        win_words.append({"w": wd["w"], "s": round(max(0.0, s), 2),
+                          "e": round(min(d, e), 2)})
+    fd = ""
+    if win_words and (cap is None or cap.get("enabled", True)):
+        cap = dict(cap or {"enabled": True}, enabled=True)
+        cap.setdefault("color", "#FFD54A")
+        if cap.get("font"):
+            got = ensure_font(cap["font"], workdir / "fonts")
+            if got:
+                cap = dict(cap, _font=got)
+                fd = f":fontsdir='{_esc(str(workdir / 'fonts'))}'"
+        ass = workdir / "short.ass"
+        ass.write_text(build_ass(win_words, cap, None, w, h, d))
+        parts.append(f"[v0]subtitles='{_esc(str(ass))}'{fd}[vout]")
+    else:
+        parts.append("[v0]null[vout]")
+
+    cmd = (["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src), "-filter_complex", ";\n".join(parts),
+            "-map", "[vout]", "-map", "[a0]",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+            "-c:a", "aac", "-b:a", "160k", "-t", f"{d:.3f}",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)])
+    _run(cmd)
+    if not out.exists() or out.stat().st_size < 10000:
+        raise RuntimeError("short encode produced no file")
+    return {"path": str(out), "dur": round(d, 2),
+            "words": len(win_words)}
 
 
 if __name__ == "__main__":

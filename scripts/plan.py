@@ -21,7 +21,8 @@ Plan schema (all times in SOURCE seconds):
 {
   "summary":    "one line a human can read",
   "cuts":       [{"start": 4.2, "end": 7.9, "why": "dead air"}],
-  "captions":   {"enabled": true, "all_caps": false, "color": "#FFD54A"} | null,
+  "captions":   {"enabled": true, "all_caps": false, "color": "#FFD54A",
+                 "karaoke": true} | null,
   "title":      {"text": "...", "at": 0.0, "dur": 2.5} | null,
   "broll":      [{"at": 30.0, "dur": 4.0, "prompt": "..."}],
   "statements": [{"at": 40.0, "dur": 5.0, "text": "...", "source": "Name"}],
@@ -89,6 +90,7 @@ You produce an EDIT PLAN as ONE minified JSON object, nothing else.
 Schema (all times are SOURCE seconds, floats):
 {"summary":"<one line>","cuts":[{"start":0.0,"end":0.0,"why":"<short reason>"}],
  "captions":{"enabled":true,"all_caps":false,"color":"#FFD54A","words":0,
+             "karaoke":true,
              "font":"GoogleFontFamily"} or null,
  "title":{"text":"<=30 chars","at":0.0,"dur":2.5} or null,
  "broll":[{"at":0.0,"dur":6.0,"prompt":"3-8 word REAL search phrase",
@@ -103,6 +105,7 @@ Schema (all times are SOURCE seconds, floats):
  "bw":[{"at":0.0,"dur":3.0}] or [],
  "callouts":[{"at":0.0,"dur":2.5,"text":"<=14 chars","sub":"<=18 chars"}] or [],
  "transition":"none" or "fade" or "wipe" or "flash",
+ "sfx":false,
  "grain":false,"vignette":false,"progress":false}
 
 EDITING RULES (talking-head craft — these override your instincts):
@@ -128,11 +131,19 @@ EDITING RULES (talking-head craft — these override your instincts):
   speech, so proposing one wastes a round trip.
   The remaining material must still flow as one continuous piece.
 - captions: default ON for speech videos: {"enabled":true,"all_caps":false,
-  "color":"#FFD54A"}. Use null only if the user asked for none. "words" is
+  "color":"#FFD54A","karaoke":true}. Use null only if the user asked for
+  none. "karaoke" sweeps each word with the accent color as it's spoken —
+  keep it true for punchy/energetic pieces, false for calm documentary
+  narration. "words" is
   words-per-caption pacing: 3, 4, 5, 6, 7 or 0 = your recommended choice
   for this footage (default 0 unless the user said otherwise). "font" is a
   Google Fonts family name (e.g. "Anton", "Bebas Neue", "Montserrat") when
   the user names one — otherwise omit it.
+- sfx: "sfx":true adds real WHOOSHES at cut seams and soft HITS on
+  callout/quote pop-ins (public-domain sound effects, mixed low under the
+  voice). Default true for high-energy topics (sports, tech hype, listicles,
+  dramatic reveals); false for calm/serious/sad material or when the user
+  says "no sound effects".
 - title: DEFAULT null — do NOT add a title card unless the user explicitly
   asked for one. When they do: <=30 chars at a natural opening beat
   (at:0-3s, dur 2.0-3.5s).
@@ -158,10 +169,13 @@ EDITING RULES (talking-head craft — these override your instincts):
   newspaper/press-photo scans from Commons for headline beats, and
   broadcast-studio stock for "the channel reported" lines.
   Prompt = literal 3-8 word search phrase made of spoken nouns. Light
-  cadence: one shot per 20-45s; leave personal/emotional lines plain; each
+  cadence: keep the motion GOING — roughly ONE shot every 8-15 seconds so
+  most of the video has fresh imagery (denser for short pieces: a 60-90s
+  video wants 5-8 shots; longer pieces one per 15-25s), spaced at least
+  6s apart; leave personal/emotional lines plain; each
   shot 5-9s (6 typical) — shots must feel like they LAST, never 2-3s blips;
-  never cover the hook (first 4s) or emotional peaks, never cluster shots
-  within 8s of each other. If nothing real can match, drop the shot — a
+  never cover the hook (first 4s) or emotional peaks. If nothing real can
+  match, drop the shot — a
   smaller broll list beats filler.
 - statements: if a QUOTES list was provided, place 1-3 of them as on-screen
   cards reinforcing the spoken idea at non-hook moments (only if the quotes
@@ -1082,6 +1096,7 @@ def validate(plan: dict, duration: float, words: list = None,
                            "all_caps": bool(cap.get("all_caps", False)),
                            "color": color,
                            "words": words_pc,
+                           "karaoke": bool(cap.get("karaoke", True)),
                            "font": font}
 
     # Title cards OFF by default (user decision: they covered the hook and
@@ -1228,6 +1243,7 @@ def validate(plan: dict, duration: float, words: list = None,
     out["transition"] = (str(plan.get("transition") or "none").lower()
                          if str(plan.get("transition") or "none").lower()
                          in ("fade", "wipe", "flash") else "none")
+    out["sfx"] = bool(plan.get("sfx"))
     out["grain"] = bool(plan.get("grain"))
     out["vignette"] = bool(plan.get("vignette"))
     out["progress"] = bool(plan.get("progress"))
