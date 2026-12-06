@@ -304,6 +304,18 @@ def gather_broll(items: list, workdir: pathlib.Path, info: dict,
             print(f"broll[{i}] page shot failed — dropped")
             continue
 
+        # ── supplied clip (tests / "use this clip"): skip the search ────────
+        pre = item.get("clip")
+        if pre and pathlib.Path(str(pre)).exists():
+            try:
+                clip = workdir / f"broll_{i}.mp4"
+                build_stock_clip(str(pre), d, info, clip)
+                clips[i] = str(clip)
+                print(f"broll[{i}] supplied clip: {pre}")
+                continue
+            except Exception as e:                      # noqa: BLE001
+                print(f"supplied clip failed: {str(e)[:120]}")
+
         q = stock_query(item.get("prompt", ""))
         if media:
             try:
@@ -530,8 +542,9 @@ def render(source: str, plan: dict, words: list, out_path: str,
                 continue
             try:
                 shot = _media.screenshot_quote(
-                    st["url"], st.get("highlight") or st["text"],
-                    workdir, TW, TH)
+                    st["url"], st["text"],
+                    workdir, TW, TH,
+                    highlight=st.get("highlight") or "")
             except Exception as e:  # noqa: BLE001 — fall back to text card
                 print(f"statement screenshot failed: {str(e)[:140]}")
                 shot = None

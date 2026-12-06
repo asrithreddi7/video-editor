@@ -39,7 +39,7 @@ bot:  ✅ vlog_final.mp4 · cut 2:14 · 64 MB
 | Feature | Details |
 |---------|---------|
 | **B-roll footage** | Real stock **video clips and photos** from Pexels, Pixabay, Wikimedia Commons, **NASA video + photos**, **Universal Newsreels / Prelinger** (genuine public-domain 1929–67 "news channel" footage for history & documentary beats), Internet Archive, Openverse — **zero AI-generated imagery, ever**. A shot with no real source simply stays plain footage |
-| **B-roll quality gate** | Dark/blank clips rejected (dark leaders skipped instead), **burned-in watermark/promo text OCR-rejected** (static text found in 2+ sampled frames = reject — no more `HIGHERCALLING88.COM`), results ranked by narration match, paused `401` keys auto-disabled, long queries retried short |
+| **B-roll quality gate** | Dark/blank clips rejected (dark leaders skipped instead), **burned-in watermark/promo text OCR-rejected** — sampled at 15/50/85% across the **whole clip** (the old first-6-seconds sampling missed a watermark at 0:57) — and a **persistent bottom text band** (source subtitles/credits that would clash with our captions) rejects too; results ranked by narration match, topical-title gate on Commons/Archive, paused `401` keys auto-disabled, long queries retried short |
 | **B-roll pacing** | Shots run **5–9 seconds**, auto-spaced ≥3s apart, never clustered — and the hook (first 3s) always stays clean |
 | **Page shots** | Facts trigger a **live screen-recording of the real source page** (Wikipedia / `*.gov` — allowlisted): headless Chrome loads it, then runs a **PLANNED camera move driven by your narration's own word timings** — hold the headline, eased pan to the passage the words are about, **HOLD while those words are on screen**, and a **yellow highlight on the spoken phrase** (CSS Custom Highlight; falls back to a single smooth glide when no keyword appears on the page) — the "someone is looking this up right now" beat, paced to the script instead of flicked like a Shorts feed. Frames are stitched at their real capture timestamps (smooth even when bursty) and freeze-padded so the clip always covers the window. **Static screenshot + slow drift is the automatic fallback** whenever recording fails (short window, no Chrome, blocked page) — never fatal | $0 |
 | **Bottom-right PiP** | Your video shrinks into a **rounded-corner box in the bottom-right**, lifted clear of the caption zone, and **plays over every B-roll/page window** — you are never fully hidden |
@@ -95,12 +95,15 @@ keep them rare (most plans use one or two, never all):
 - Failed renders return to *awaiting* with the reason — one tap retries
 - **`/make <topic>`** — no video? It writes the script, narrates it with
   the voice ring (**Kokoro `am_fenrir`/`af_heart` → edge-tts → Piper**),
-  builds a real-stock 1080×1920 base and drops into the *same* plan/✅ loop
+  builds a real-stock **multi-shot base** (up to two search angles cut
+  into an 8-second-shot collage — not one clip looping for a minute) and
+  drops into the *same* plan/✅ loop
 - **`/srt`** — subtitles file, timed to the **edited** cut (ramps and
   transitions included, never drifting from the MP4) · **`/audio`** — the
   narration alone, cut and ramped exactly like the video, as an MP3 ·
   **`/thumb [secs] [headline]`** — a real frame from your video with the
   hook line burned on, ready to upload as a thumbnail
+- **`/undo`** — take back your last change request and re-plan
 - `/new` `/status` `/cancel` `/help`; one active session per chat
 
 ### 🏗 Infrastructure (all $0)

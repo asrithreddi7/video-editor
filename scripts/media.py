@@ -402,6 +402,12 @@ def _commons_video(query: str, workdir: pathlib.Path):
             continue
         if not ii.get("url"):
             continue
+        # SEMANTIC GATE (same idea as the Archive one): the file's own
+        # title must mention the query — Commons search matches loosely
+        # and a topical-sounding query used to accept unrelated clips
+        if relevance(query, title) == 0:
+            print(f"media: commons off-topic, skipped: {title[:70]!r}")
+            continue
         try:
             if int(ii.get("size") or 0) > MAX_BYTES["video"]:
                 continue
@@ -548,35 +554,86 @@ _WM_RE = re.compile(r"(https?://\S+|www\.[a-z0-9.-]+\.[a-z]{2,}"
 
 
 def text_overlay_hit(path) -> bool:
-    """True when frames carry a static burned-in watermark (OCR).
+    """True when frames carry a static burned-in watermark (OCR) or a
+    persistent bottom text band (subtitles/credits — these would CLASH
+    with our own captions, and QA flagged exactly that in production).
 
-    Samples 3 frames and OCRs each (tesseract, psm 11). A watermark is
-    STATIC, so the same promo text in 2+ frames rejects the clip; one-off
-    garbage text differs frame to frame and passes. Returns False when
+    Samples THREE frames SPREAD ACROSS THE WHOLE CLIP (the old sampling
+    only ever saw the first ~6 seconds — a watermark at 0:57 slipped
+    straight through). A watermark is STATIC, so the same promo text in
+    2+ frames rejects the clip; a bottom band counts as a hit when 2+ of
+    the 3 frames show readable text down there (moving subtitles still
+    trigger — presence, not content, is what we test). Returns False when
     tesseract isn't installed — the gate silently skips, never blocks."""
     exe = shutil.which("tesseract")
     if not exe:
         return False
     try:
         p = pathlib.Path(str(path))
+        # clip duration (for spread sampling) — unknown => old behaviour
+        dur = 0.0
+        try:
+            r = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries",
+                 "format=duration", "-of", "csv=p=0", str(p)],
+                capture_output=True, text=True, timeout=20)
+            dur = float((r.stdout or "0").strip() or 0)
+        except (ValueError, subprocess.SubprocessError):
+            dur = 0.0
         td = p.parent / "_ocr"
         if td.exists():
             for old in td.glob("*.png"):
                 old.unlink()
         td.mkdir(exist_ok=True)
-        subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", str(p),
-             "-vf", "fps=1/2,scale=480:-2", "-frames:v", "3",
-             str(td / "f%d.png")],
-            capture_output=True, text=True, timeout=30, check=True)
-        frames = sorted(td.glob("*.png"))
-        hits = 0
+        marks = (0.15, 0.5, 0.85) if dur > 6 else (0.05, 0.5, 0.95)
+        frames = []
+        for i, frac in enumerate(marks):
+            ss = max(0.0, dur * frac)
+            out = td / f"f{i}.png"
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-ss", f"{ss:.2f}",
+                     "-i", str(p), "-frames:v", "1", "-vf", "scale=480:-2",
+                     str(out)], capture_output=True, text=True, timeout=30,
+                    check=True)
+                if out.exists() and out.stat().st_size > 500:
+                    frames.append(out)
+            except subprocess.SubprocessError:
+                continue
+        if not frames:
+            return False
+        wm_hits = 0
+        band_hits = 0
         for fr in frames:
             r = subprocess.run([exe, str(fr), "stdout", "--psm", "11"],
                                capture_output=True, text=True, timeout=30)
-            if _WM_RE.search(r.stdout or ""):
-                hits += 1
-        if hits >= 2 or (len(frames) <= 1 and hits == 1):
+            ocr = r.stdout or ""
+            if _WM_RE.search(ocr):
+                wm_hits += 1
+            # bottom text band: crop the lowest 25% and count words
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-i", str(fr),
+                     "-vf", "crop=iw:ih*0.25:0:ih*0.75",
+                     str(td / "b.png")], capture_output=True, timeout=20,
+                    check=True)
+                r2 = subprocess.run([exe, str(td / "b.png"), "stdout",
+                                     "--psm", "11"],
+                                    capture_output=True, text=True,
+                                    timeout=30)
+                words_ = re.findall(r"[A-Za-z0-9][A-Za-z0-9'’]{1,}",
+                                    r2.stdout or "")
+                if len(words_) >= 4:
+                    band_hits += 1
+            except subprocess.SubprocessError:
+                pass
+        if wm_hits >= 2 or (len(frames) <= 1 and wm_hits == 1):
+            print(f"media: burned-in promo text in {wm_hits}/{len(frames)} "
+                  f"sampled frame(s) — rejected")
+            return True
+        if band_hits >= 2 or (len(frames) <= 1 and band_hits == 1):
+            print(f"media: bottom text band (subtitles/credits) in "
+                  f"{band_hits}/{len(frames)} frames — rejected")
             return True
         return False
     except Exception as e:                        # noqa: BLE001
@@ -795,6 +852,10 @@ def find_image(query: str, workdir: pathlib.Path, _again: bool = True) -> dict |
         if hit:
             if image_is_blank(hit["path"]):
                 print(f"media: blank/flat image from {hit['source']} "
+                      f"— rejected ({query!r})")
+                continue
+            if text_overlay_hit(hit["path"]):
+                print(f"media: {hit['source']} image has burned-in text "
                       f"— rejected ({query!r})")
                 continue
             return hit
@@ -1100,6 +1161,10 @@ _PACE_DROP = {
     "after", "before", "during", "under", "between", "through",
     "these", "those", "some", "many", "more", "most", "only", "also",
     "just", "like", "make", "made", "take", "took", "very", "still",
+    # glue that snuck into camera picks ("…trip around the Sun. Astronomers
+    # call this…") while the REAL page words got cut off at the 6-pick cap
+    "around", "across", "because", "where", "every", "never", "always",
+    "call", "calls", "look", "looks", "give", "gives", "keep", "keeps",
 }
 
 
@@ -1123,7 +1188,7 @@ def _pace_keywords(words: list, dur: float) -> list:
         picks.append({"t": t, "at": round(s, 2),
                       "end": round(float(w.get("e") or s), 2),
                       "i": len(picks)})
-        if len(picks) >= 6:
+        if len(picks) >= 10:
             break
     return picks
 
@@ -1134,23 +1199,42 @@ _PACE_SEL = "p,li,h2,h3,td,blockquote"
 def _pace_scan_expr(kws: list) -> str:
     """JS: find each spoken keyword in the rendered article and return its
     block index, offset inside the block's text, and the scroll position
-    that parks it a third down the viewport."""
+    that parks it a third down the viewport.
+
+    Match ladder (production saw 6 keywords -> 0 matches, killing the
+    whole camera plan): exact substring → 6-char prefix (page says
+    "rotations", we said "rotation") → window.find() across ANY node
+    (text split across elements or outside the block selector)."""
     return (
         "(()=>{const kws=" + json.dumps(kws, ensure_ascii=False) + ";"
         "const sel='" + _PACE_SEL + "';"
         "const blocks=[...document.querySelectorAll(sel)];"
         "const out=[];"
         "for(const k of kws){"
+        "let hit=null;"
         "for(let bi=0;bi<blocks.length;bi++){"
         "const el=blocks[bi],r=el.getBoundingClientRect();"
         "if(r.height<8||r.width<40)continue;"
-        "const idx=(el.textContent||'').toLowerCase().indexOf(k.t);"
+        "const txt=(el.textContent||'').toLowerCase();"
+        "let idx=txt.indexOf(k.t),mlen=k.t.length;"
+        "if(idx<0&&k.t.length>=6){idx=txt.indexOf(k.t.slice(0,6));mlen=6;}"
         "if(idx<0)continue;"
-        "const y=r.top+window.scrollY;"
-        "const ry=Math.max(0,Math.min(y-innerHeight*0.32,"
-        "document.documentElement.scrollHeight-innerHeight));"
-        "out.push({i:k.i,bi,idx,len:k.t.length,y:ry,"
-        "at:k.at,end:k.end});break;}"
+        "hit={i:k.i,bi,idx,len:mlen,"
+        "y:Math.max(0,Math.min(el.getBoundingClientRect().top+window.scrollY"
+        "-innerHeight*0.32,"
+        "document.documentElement.scrollHeight-innerHeight)),"
+        "at:k.at,end:k.end};break;}"
+        "if(!hit){try{"
+        "if(window.find(k.t,false,false,true,false,false,false)){"
+        "const s=getSelection();const rr=s.rangeCount?s.getRangeAt(0)"
+        ".getBoundingClientRect():null;"
+        "if(rr&&(rr.height||rr.width)){"
+        "hit={i:k.i,bi:-1,idx:0,len:k.t.length,"
+        "y:Math.max(0,Math.min(rr.top+window.scrollY-innerHeight*0.32,"
+        "document.documentElement.scrollHeight-innerHeight)),"
+        "at:k.at,end:k.end};}}"
+        "}catch(e){}}"
+        "if(hit)out.push(hit);"
         "if(out.length>=3)break;}"
         "return JSON.stringify(out);})()")
 
@@ -1641,41 +1725,97 @@ def _crop_around(png: str, rect, workdir: pathlib.Path):
     return str(out), new_rect
 
 
+def _crop_article(png: str, vw: int, vh: int, workdir: pathlib.Path):
+    """Readable fallback window when no highlight band was found:
+    a viewport-scale crop (never the entire scroll-height page).
+    Fragment screenshots are already scrolled to the quote — crop those
+    centred; plain full-page shots get a window near the article lead."""
+    try:
+        from PIL import Image
+        im = Image.open(png).convert("RGB")
+    except Exception:                                  # noqa: BLE001
+        return None
+    W, H = im.size
+    if W < 400 or H < 200:
+        return None
+    scrolled = H <= vh * 1.35                          # viewport shot
+    cw = int(W * 0.78)
+    ch = int(min(H, vh * 0.66 if scrolled else vh * 0.66))
+    ch = max(ch, 240)
+    if not scrolled and ch >= H:                       # tiny full-page shot
+        ch = int(H * 0.55)
+    left = (W - cw) // 2
+    top = int(H * 0.06) if scrolled else int(H * 0.12)
+    top = max(0, min(top, H - ch))
+    out = workdir / ("win_" + pathlib.Path(png).name)
+    try:
+        im.crop((left, top, left + cw, top + ch)).save(out)
+    except Exception:                                  # noqa: BLE001
+        return None
+    return str(out) if out.exists() and out.stat().st_size > 5000 else None
+
+
 def screenshot_quote(url: str, text: str, workdir: pathlib.Path,
-                     w: int, h: int):
+                     w: int, h: int, highlight: str = ""):
     """Screenshot of the real page with the QUOTE ZOOMED when detectable.
 
     Chrome Text Fragments (`#:~:text=...`) scroll to and highlight the exact
-    phrase in pale purple. We screenshot the fragment URL and look for that
-    band:
-      * found    -> crop to it, return the rect (fractions) for the
-                     yellow highlighter sweep
-      * not found -> full-page fallback, no rect
+    phrase in pale purple. One long fragment fails whenever punctuation or
+    a page quirk fights the prefix match (production: the whole quote fell
+    back to an unreadable full-page shot), so we try a LADDER:
+      1. the planner's short `highlight` phrase (most likely to land),
+      2. the first ~60 chars of the quote,
+      3. the full (≤120 char) prefix,
+    first hit wins — cropped to the band with its sweep rect.
+    Only if every fragment misses: a cropped article window (readable-ish)
+    instead of the entire scroll-height page.
     Returns {"path", "zoomed", "rect"} or None.
     """
     frag = re.sub(r"\s+", " ", str(text or "")).strip().strip("\"'”“")
     if not frag or not _allowed_page(url):
         return None
-    # text fragments must end on a whole word to match
-    frag = frag[:120]
-    if len(frag) >= 120:
-        frag = frag.rsplit(" ", 1)[0]
-    hl_url = url + "#:~:text=" + urllib.parse.quote(frag)
-    hl = screenshot_page(hl_url, workdir / "frag", w, h)
-    if not hl:
-        plain = screenshot_page(url, workdir / "plain", w, h)
-        return {"path": plain, "zoomed": False, "rect": None} if plain else None
-    rect = highlight_rect(hl)
-    if rect:
-        path, rect = _crop_around(hl, rect, workdir)
-        print(f"media: quote located — zoomed, highlight rect "
-              f"{tuple(round(v, 3) for v in rect)}")
-        return {"path": path, "zoomed": True, "rect": rect}
-    plain = screenshot_page(url, workdir / "plain", w, h)
+
+    cands = []
+    hl = re.sub(r"\s+", " ", str(highlight or "")).strip().strip("\"'”“")
+    if hl and len(hl) <= 100 and hl.lower() in frag.lower():
+        cands.append(hl)
+    short = frag[:60]
+    if len(short) >= 12:
+        short = short.rsplit(" ", 1)[0] if " " in short else short
+        if short.lower() not in {c.lower() for c in cands}:
+            cands.append(short)
+    long_ = frag[:120]
+    if len(long_) >= 12:
+        long_ = long_.rsplit(" ", 1)[0]
+        if long_.lower() not in {c.lower() for c in cands}:
+            cands.append(long_)
+
+    tried = []
+    for c in cands:
+        hl_url = url + "#:~:text=" + urllib.parse.quote(c)
+        shot = screenshot_page(hl_url, workdir / "frag", w, h)
+        if not shot:
+            continue
+        tried.append(shot)
+        rect = highlight_rect(shot)
+        if rect:
+            path, rect = _crop_around(shot, rect, workdir)
+            print(f"media: quote located via {c[:40]!r} — zoomed, highlight "
+                  f"rect {tuple(round(v, 3) for v in rect)}")
+            return {"path": path, "zoomed": True, "rect": rect}
+
+    # nothing lit up: a readable article window beats the full scroll page
+    plain = tried[0] if tried else screenshot_page(url, workdir / "plain",
+                                                   w, h)
     if plain:
+        crop = _crop_article(plain, w, h, workdir)
+        if crop:
+            print(f"media: quote band not visible in {len(cands)} "
+                  f"fragment attempt(s) — readable article window")
+            return {"path": crop, "zoomed": False, "rect": None}
         print("media: quote band not visible — full-page fallback")
         return {"path": plain, "zoomed": False, "rect": None}
-    return {"path": hl, "zoomed": False, "rect": None}
+    return None
 
 
 # --------------------------------------------------------------------------

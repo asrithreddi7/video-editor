@@ -49,8 +49,10 @@ HELP = (
     "build a plan from REAL footage — then you ✅\n"
     "• `/srt` → subtitles file (edit-timed) · `/audio` → the narration, "
     "cut like the video · `/thumb [secs] [text]` → thumbnail frame\n"
+    "• `/undo` → take back your last change request\n"
     "• 🗑 cancel → throw the session away\n\n"
-    "Commands: /make  /srt  /audio  /thumb  /new  /status  /cancel  /help"
+    "Commands: /make  /srt  /audio  /thumb  /undo  /new  /status  "
+    "/cancel  /help"
 )
 
 MAKE_SYSTEM = (
@@ -311,14 +313,12 @@ def handle_make(topic: str, chat_id: int) -> None:
         try:
             raw = planner.complete(MAKE_SYSTEM, f"Topic: {topic}",
                                     temperature=0.75).strip()
-            if "```" in raw:                   # strip code fences
-                m = re.search(r"```(?:json)?\s*(.*?)```", raw, re.S)
-                if m:
-                    raw = m.group(1).strip()
-            s, e = raw.find("{"), raw.rfind("}")
-            if s < 0 or e <= s:
-                raise ValueError(f"no JSON in response: {raw[:80]!r}")
-            data = json.loads(raw[s:e + 1])
+            # SAME repair ladder as the edit planner (fences, Python repr,
+            # quote-swap) — a script answer with single-quoted JSON used
+            # to burn an entire attempt on a recoverable parse error
+            data = planner._parse_json(raw)
+            if not isinstance(data, dict):
+                raise ValueError(f"no JSON object in response: {raw[:80]!r}")
             lines = [str(l).strip() for l in (data.get("lines") or [])
                      if str(l).strip()]
             if len(lines) < 2:
@@ -368,43 +368,90 @@ def handle_make(topic: str, chat_id: int) -> None:
                                         "in a few minutes"})
         return
 
-    # 3. REAL base footage from the topic's nouns (never AI imagery)
+    # 3. REAL base footage from the topic's nouns (never AI imagery).
+    #    COLLAGE: up to two real search angles (the topic itself, then the
+    #    script's own nouns) — the base becomes a sequence of shots instead
+    #    of one clip looping for a minute (one weak clip used to poison
+    #    the WHOLE video; QA caught its watermark at 0:57).
     step("🎞️ finding REAL footage for the base…")
     import media
     try:
         q = renderv.stock_query(topic)
-    except Exception:                # noqa: BLE001
+    except Exception:                                # noqa: BLE001
         q = topic
-    vid = img = None
-    for kind, fn in (("video", media.find_video), ("image", media.find_image)):
+    queries = [q]
+    try:
+        q2 = media.keywords(" ".join(lines)[:1500], 4)
+        if q2 and q2.lower() != q.lower():
+            queries.append(q2)
+    except Exception:                                # noqa: BLE001
+        pass
+    vids, seen_paths = [], set()
+    for qq in queries:
         try:
-            hit = fn(q, WORK)
-        except Exception as ex:      # noqa: BLE001
-            print(f"make stock {kind}: {str(ex)[:120]}")
+            hit = media.find_video(qq, WORK)
+        except Exception as ex:                      # noqa: BLE001
+            print(f"make stock video: {str(ex)[:120]}")
             hit = None
-        if hit and hit.get("path"):
-            if kind == "video":
-                vid = hit
-            else:
-                img = hit
-            break
-    if not vid and not img:
+        if hit and hit.get("path") and hit["path"] not in seen_paths:
+            seen_paths.add(hit["path"])
+            vids.append(hit)
+    img = None
+    if not vids:
+        try:
+            img = media.find_image(q, WORK)
+        except Exception as ex:                      # noqa: BLE001
+            print(f"make stock image: {str(ex)[:120]}")
+            img = None
+    if not vids and not img:
         tg.call("sendMessage", {"chat_id": chat_id,
                                 "text": f"❌ no real footage found for "
                                         f"{q!r} — send /make with a "
                                         "different topic"})
         return
 
-    # 4. mux: footage (looped/cropped to 1080×1920) + narration = source
+    # 4. mux: base footage (looped/cropped to 1080×1920) + narration = source
     dur = float(res["duration"])
-    vf = ("scale=1080:1920:force_original_aspect_ratio=increase,"
-          "crop=1080:1920,fps=30")
-    if vid:
-        head = ["-stream_loop", "-1", "-i", vid["path"]]
-        src_desc = vid.get("source") or "stock"
+    base_media, src_desc = None, "stock"
+    if len(vids) >= 2:
+        # two+ shots: cut 8s segments into a block, then loop the block
+        segs = []
+        for n, v in enumerate(vids[:3]):
+            segp = src.with_name(f"base_seg{n}.mp4")
+            try:
+                renderv.build_stock_clip(v["path"], 8.0,
+                                         {"w": 1080, "h": 1920, "fps": 30.0},
+                                         segp, start=float(v.get("start") or 0))
+                segs.append(segp)
+            except Exception as ex:                  # noqa: BLE001
+                print(f"make base segment {n} failed: {str(ex)[:120]}")
+        if len(segs) >= 2:
+            lst = src.with_name("base_block.txt")
+            lst.write_text("".join(f"file '{p.resolve()}'\n" for p in segs))
+            block = src.with_name("base_block.mp4")
+            try:
+                r = subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-f", "concat",
+                     "-safe", "0", "-i", str(lst), "-c", "copy",
+                     str(block)], capture_output=True, text=True, timeout=300)
+                if r.returncode == 0 and block.exists() and \
+                        block.stat().st_size > 10000:
+                    base_media = block
+                    src_desc = " + ".join(
+                        (v.get("source") or "stock") for v in vids[:3])
+                    print(f"make: base collage block from {len(segs)} shots")
+            except Exception as ex:                  # noqa: BLE001
+                print(f"make base block failed: {str(ex)[:120]}")
+    if base_media:
+        head = ["-stream_loop", "-1", "-i", str(base_media)]
+    elif vids:
+        head = ["-stream_loop", "-1", "-i", vids[0]["path"]]
+        src_desc = vids[0].get("source") or "stock"
     else:
         head = ["-loop", "1", "-i", img["path"]]
         src_desc = img.get("source") or "stock"
+    vf = ("scale=1080:1920:force_original_aspect_ratio=increase,"
+          "crop=1080:1920,fps=30")   # identity for a pre-built collage block
     cmd = (["ffmpeg", "-y", "-v", "error"] + head + ["-i", str(wav),
            # EXPLICIT maps: default selection would take the STOCK clip's
            # own soundtrack (old film noise) over the narration
@@ -628,6 +675,44 @@ def handle_text(msg: dict, chat_id: int) -> None:
                                     "parse_mode": "Markdown"})
             return
         handle_make(topic, chat_id)
+        return
+
+    # ── /undo — take back the last instruction (plans are one conversation;
+    #    a mistyped change shouldn't cost a full re-plan round trip) ─────────
+    if text.startswith("/undo"):
+        if not sess or not sess.get("instructions"):
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "nothing to undo"})
+            return
+        if sess["status"] == "rendering":
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "⏳ still rendering — hold on"})
+            return
+        if sess["status"] == "cancelled":
+            state.drop(state.session_path(chat_id))
+            state.push("stale session cleared")
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "old session closed — send a "
+                                            "new video 📹"})
+            return
+        dropped = sess["instructions"].pop()
+        sess["status"] = "awaiting"
+        sess["updated"] = time.time()
+        state.save_session(chat_id, sess)
+        state.push("instruction undone")
+        tg.call("sendMessage", {"chat_id": chat_id,
+                                "text": f"↩️ removed: “{dropped[:80]}”"})
+        tg.call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        p = planner.build_plan({"lines": sess["lines"]}, sess["duration"],
+                               sess["instructions"], prev_plan=sess["plan"],
+                               frames=sess.get("frames"),
+                               quotes=sess.get("quotes"),
+                               video=sess.get("video_uri"),
+                               words=sess.get("words"))
+        sess["plan"] = p
+        push_plan_message(sess, chat_id)
+        state.save_session(chat_id, sess)
+        state.push("plan updated")
         return
 
     # ── packager exports: /srt subtitles · /audio narration · /thumb ────────
