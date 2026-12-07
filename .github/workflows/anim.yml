@@ -1,0 +1,79 @@
+# anim — Batch 8 spike: 10s Blender test render, fully on the cloud ($0).
+#
+# Proves the whole anime-pipeline foundation in one job:
+#   Blender (apt) -> headless Cycles CPU + Freestyle -> ffmpeg assemble
+#   -> MP4 posted straight to the chat via the existing bot.
+# No Mac, no local installs, no assets — primitives only.
+name: anim
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# one anim render at a time
+concurrency:
+  group: anim
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TG_TOKEN: ${{ secrets.TG_TOKEN }}
+      TG_CHAT: ${{ secrets.TG_CHAT }}
+    steps:
+      - name: Configured?
+        id: chk
+        run: |
+          if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::anim idle — TG secrets not set yet (normal during setup)"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.chk.outputs.ready == 'true'
+
+      - name: Install Blender + ffmpeg
+        if: steps.chk.outputs.ready == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq blender ffmpeg
+          blender --version | head -1
+          ffmpeg -version | head -1
+
+      - name: Render (Blender headless, Cycles CPU, 240 frames)
+        if: steps.chk.outputs.ready == 'true'
+        run: |
+          mkdir -p /tmp/anim/frames
+          blender -b -P scripts/anim/scene.py -- --out /tmp/anim/frames
+          ls /tmp/anim/frames | wc -l
+
+      - name: Assemble + synthesize audio
+        if: steps.chk.outputs.ready == 'true'
+        run: bash scripts/anim/build.sh /tmp/anim/frames /tmp/anim/anim_test.mp4
+
+      - name: Post to chat
+        if: steps.chk.outputs.ready == 'true'
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "scripts")
+          import tg
+          tg.send_video(int(os.environ["TG_CHAT"]), "/tmp/anim/anim_test.mp4",
+              caption="🎬 Anim spike v1 — 10s · 720p · Blender on a GitHub "
+                      "runner (Cycles CPU + Freestyle outlines). Chibi bounce "
+                      "with squash/stretch, sunset sky, blink, synced boings. "
+                      "Zero assets — every shape is built by code.")
+          print("posted")
+          PY
+
+      - name: Failure alert to chat
+        if: failure() && steps.chk.outputs.ready == 'true'
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: 'python3 scripts/tgnotify.py "❌ anim run failed — details: $RUN_URL" || true'
