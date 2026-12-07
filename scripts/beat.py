@@ -124,7 +124,7 @@ def estimate_bpm(flux, fps):
         den = y0 - 2 * y1 + y2
         if abs(den) > 1e-12:
             lag_f += float(np.clip(0.5 * (y0 - y2) / den, -0.5, 0.5))
-    if lag_f <= 0 or ac[bi] < 0.01:
+    if lag_f <= 0 or ac[lags[bi]] < 0.01:
         return None
     return float(60.0 * fps / lag_f)
 

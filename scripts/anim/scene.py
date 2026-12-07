@@ -34,6 +34,7 @@ while i < len(argv):
 
 OUT = ARGS.get("--out", "/tmp/anim/frames")
 CHAR = ARGS.get("--char")
+ANIM = ARGS.get("--anim")       # animation-library GLB (same skeleton)
 GRASS = ARGS.get("--grass")
 os.makedirs(OUT, exist_ok=True)
 
@@ -415,9 +416,30 @@ if CHAR and os.path.exists(CHAR) and os.path.getsize(CHAR) > 10000:
                 except Exception as e:
                     print(f"ANIM: toonify skipped ({e})", flush=True)
 
+        # optional: import a separate animation-library GLB (KayKit ships
+        # animations in their own file on the shared Rig_Medium skeleton).
+        # The file's own mannequin gets removed after the action is taken.
+        anim_objs = []
+        if ANIM and os.path.exists(ANIM) and os.path.getsize(ANIM) > 10000:
+            a_before = set(bpy.data.objects)
+            a_ok = False
+            for opname in ("import_scene.gltf", "wm.gltf_import"):
+                try:
+                    parts = opname.split(".")
+                    op = getattr(getattr(bpy.ops, parts[0]), parts[1])
+                    op(filepath=ANIM)
+                    a_ok = True
+                    break
+                except Exception as e:
+                    print(f"ANIM: anim import via {opname} failed ({e})",
+                          flush=True)
+            if a_ok:
+                anim_objs = [o for o in bpy.data.objects if o not in a_before]
+                print(f"ANIM: animation GLB loaded ({len(anim_objs)} objs)",
+                      flush=True)
+
         # pick + loop an animation (dance > idle > wave > walk > run)
         act = None
-        names = [a.name.lower() for a in bpy.data.actions]
         for kw in ("dance", "idle", "wave", "walk", "run"):
             for a in bpy.data.actions:
                 if kw in a.name.lower():
@@ -444,6 +466,13 @@ if CHAR and os.path.exists(CHAR) and os.path.getsize(CHAR) > 10000:
                         try:
                             ad = o.animation_data_create()
                             ad.action = act
+                            # Blender 4.4+/5.0 slotted actions: without an
+                            # explicit slot the fcurves silently don't bind
+                            if hasattr(ad, "action_slot") and \
+                                    getattr(act, "slots", None):
+                                ad.action_slot = act.slots[0]
+                            print(f"ANIM: action bound to {o.name}",
+                                  flush=True)
                         except Exception as e:
                             print(f"ANIM: force action skipped ({e})",
                                   flush=True)
@@ -457,6 +486,17 @@ if CHAR and os.path.exists(CHAR) and os.path.getsize(CHAR) > 10000:
                 print(f"ANIM: looped {n} fcurves", flush=True)
             except Exception as e:
                 print(f"ANIM: loop skipped ({e})", flush=True)
+
+        # the animation file's own mannequin was only a carrier for the
+        # action — remove it so it doesn't render next to our character
+        for o in anim_objs:
+            try:
+                bpy.data.objects.remove(o, do_unlink=True)
+            except Exception:
+                pass
+        if anim_objs:
+            print(f"ANIM: removed {len(anim_objs)} anim-file objects",
+                  flush=True)
 else:
     raise RuntimeError(
         "ANIM: character .glb missing or too small — v2 requires it")

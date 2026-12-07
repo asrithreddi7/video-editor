@@ -60,24 +60,16 @@ jobs:
           blender --version | head -1
           ffmpeg -version | head -1
 
-      - name: Fetch CC0 character + grass texture
+      - name: Fetch grass texture
         if: steps.chk.outputs.ready == 'true'
         run: |
           mkdir -p /tmp/anim
-          # animated stylized character (three.js examples mirror, verified 200);
-          # fallbacks: Mixamo Xbot, Mixamo Soldier
-          curl -fL --retry 3 --retry-delay 2 -o /tmp/anim/char.glb \
-            "https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/models/gltf/RobotExpressive/RobotExpressive.glb" \
-          || curl -fL --retry 3 -o /tmp/anim/char.glb \
-            "https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/models/gltf/Xbot.glb" \
-          || curl -fL --retry 3 -o /tmp/anim/char.glb \
-            "https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/models/gltf/Soldier.glb"
-          test -s /tmp/anim/char.glb
-          ls -la /tmp/anim/char.glb
-          # real photo grass texture (Poly Haven, CC0, no key needed)
+          # characters + SFX are committed in scripts/anim/assets/ (CC0);
+          # only the photo ground texture is fetched (Poly Haven, no key)
           curl -fL --retry 3 -o /tmp/anim/grass.jpg \
             "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/aerial_grass_rock/aerial_grass_rock_diff_2k.jpg"
           test -s /tmp/anim/grass.jpg
+          ls scripts/anim/assets/kaykit/Characters/gltf/
 
       - name: Render (Blender headless, Cycles CPU, 240 frames)
         if: steps.chk.outputs.ready == 'true'
@@ -87,13 +79,14 @@ jobs:
           # and exits 0 (would silently ship partial frames)
           blender -b --python-exit-code 1 -P scripts/anim/scene.py -- \
             --out /tmp/anim/frames \
-            --char /tmp/anim/char.glb \
+            --char scripts/anim/assets/kaykit/Characters/gltf/Knight.glb \
+            --anim scripts/anim/assets/kaykit/Animations/gltf/Rig_Medium/Rig_Medium_General.glb \
             --grass /tmp/anim/grass.jpg
           ls /tmp/anim/frames | wc -l
 
       - name: Assemble + synthesize audio
         if: steps.chk.outputs.ready == 'true'
-        run: bash scripts/anim/build.sh /tmp/anim/frames /tmp/anim/anim_test.mp4
+        run: bash scripts/anim/build.sh /tmp/anim/frames /tmp/anim/anim_test.mp4 scripts/anim/assets/sfx
 
       - name: Post to chat
         if: steps.chk.outputs.ready == 'true'
@@ -103,11 +96,12 @@ jobs:
           sys.path.insert(0, "scripts")
           import tg
           tg.send_video(int(os.environ["TG_CHAT"]), "/tmp/anim/anim_test.mp4",
-              caption="🎬 Anim v3 — the character is finally IN: real CC0 "
-                      "animated character (toon-shaded), ink outlines, layered "
-                      "sunset mountains, photo grass (Poly Haven CC0), rim "
-                      "light, DOF, glow. v2 bug fixed: Blender was missing "
-                      "numpy for the glTF import. 10s · 720p · cloud · $0.")
+              caption="🎬 Anim v4 — real character (KayKit CC0 Knight, "
+                      "toon-shaded, idle animation from the Rig_Medium "
+                      "library), ink outlines, layered sunset mountains, "
+                      "photo grass, rim light, DOF, glow. Real audio now: "
+                      "birdsong/breeze bed + cinematic sub-boom + wind "
+                      "chimes (no more synth boings). 10s · 720p · $0.")
           print("posted")
           PY
 
