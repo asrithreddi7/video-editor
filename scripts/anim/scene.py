@@ -48,13 +48,19 @@ scene.render.image_settings.file_format = "PNG"
 scene.render.filepath = os.path.join(OUT, "f_")
 scene.render.film_transparent = False
 # flat punchy colors — AgX/Filmic wash out the cel palette
-scene.view_settings.view_transform = "Standard"
-scene.view_settings.look = "None"
+try:
+    scene.view_settings.view_transform = "Standard"
+    scene.view_settings.look = "None"
+except Exception as e:  # noqa: BLE001
+    print(f"ANIM: view transform fallback ({e})", flush=True)
 scene.render.use_compositing = True
-# anime ink lines
-scene.render.use_freestyle = True
-scene.render.line_thickness_mode = "ABSOLUTE"
-scene.render.line_thickness = 1.6
+# anime ink lines (freestyle — optional, guarded: render must not die without it)
+try:
+    scene.render.use_freestyle = True
+    scene.render.line_thickness_mode = "ABSOLUTE"
+    scene.render.line_thickness = 1.6
+except Exception as e:  # noqa: BLE001
+    print(f"ANIM: freestyle unavailable ({e})", flush=True)
 
 # ------------------------------------------------------------- helpers -----
 def toon(name, color, size=1.3, smooth=0.05):
@@ -63,12 +69,18 @@ def toon(name, color, size=1.3, smooth=0.05):
     nt = m.node_tree
     nt.nodes.clear()
     out = nt.nodes.new("ShaderNodeOutputMaterial")
-    t = nt.nodes.new("ShaderNodeBsdfToon")
-    t.component = "DIFFUSE"
-    t.inputs["Color"].default_value = (*color, 1.0)
-    t.inputs["Size"].default_value = size
-    t.inputs["Smooth"].default_value = smooth
-    nt.links.new(t.outputs[0], out.inputs["Surface"])
+    try:
+        t = nt.nodes.new("ShaderNodeBsdfToon")
+        t.component = "DIFFUSE"
+        t.inputs["Color"].default_value = (*color, 1.0)
+        t.inputs["Size"].default_value = size
+        t.inputs["Smooth"].default_value = smooth
+        nt.links.new(t.outputs[0], out.inputs["Surface"])
+    except Exception as e:  # noqa: BLE001 — toon BSDF missing → flat diffuse
+        print(f"ANIM: toon fallback for {name} ({e})", flush=True)
+        d = nt.nodes.new("ShaderNodeBsdfDiffuse")
+        d.inputs["Color"].default_value = (*color, 1.0)
+        nt.links.new(d.outputs[0], out.inputs["Surface"])
     return m
 
 
@@ -128,15 +140,34 @@ def key(obj, prop, frame):
     obj.keyframe_insert(prop, frame=frame)
 
 
-def fix_handles(obj):
-    ad = obj.animation_data
-    if not (ad and ad.action):
+def _iter_fcurves(action):
+    # legacy API (<= 4.3)
+    if hasattr(action, "fcurves"):
+        yield from action.fcurves
         return
-    for fc in ad.action.fcurves:
-        for kp in fc.keyframe_points:
-            kp.handle_left_type = "AUTO_CLAMPED"
-            kp.handle_right_type = "AUTO_CLAMPED"
-            kp.interpolation = "BEZIER"
+    # slotted actions (4.4+/5.0 — CI ships Blender 5.0)
+    for layer in getattr(action, "layers", []):
+        for strip in getattr(layer, "strips", []):
+            if getattr(strip, "type", "") != "KEYFRAME":
+                continue
+            for cb in getattr(strip, "channelbags", []):
+                yield from cb.fcurves
+
+
+def fix_handles(obj):
+    """Best-effort: factory defaults are already bezier/auto-clamped, so a
+    failure here only means we skip a cosmetic normalization."""
+    try:
+        ad = obj.animation_data
+        if not (ad and ad.action):
+            return
+        for fc in _iter_fcurves(ad.action):
+            for kp in fc.keyframe_points:
+                kp.handle_left_type = "AUTO_CLAMPED"
+                kp.handle_right_type = "AUTO_CLAMPED"
+                kp.interpolation = "BEZIER"
+    except Exception as e:  # noqa: BLE001 — never kill the render over handles
+        print(f"ANIM: fix_handles skipped ({e})", flush=True)
 
 
 # ------------------------------------------------------------- palette -----
@@ -327,42 +358,53 @@ fix_handles(cam)
 scene.camera = cam
 
 # ----------------------------------------------------------- freestyle -----
-vl = scene.view_layers[0]
-fs = vl.freestyle_settings
-ls = fs.linesets[0] if len(fs.linesets) else fs.linesets.new("LineSet")
-for attr in ("select_silhouette", "select_border", "select_crease",
-             "select_external_contour", "select_contour"):
-    if hasattr(ls, attr):
-        try:
-            setattr(ls, attr, True)
-        except Exception:
-            pass
-ls.linestyle.color = (0.0, 0.0, 0.0)
-ls.linestyle.thickness = 1.6
+try:
+    vl = scene.view_layers[0]
+    fs = vl.freestyle_settings
+    if fs is not None:
+        ls = fs.linesets[0] if len(fs.linesets) else fs.linesets.new("LineSet")
+        for attr in ("select_silhouette", "select_border", "select_crease",
+                     "select_external_contour", "select_contour"):
+            if hasattr(ls, attr):
+                try:
+                    setattr(ls, attr, True)
+                except Exception:
+                    pass
+        ls.linestyle.color = (0.0, 0.0, 0.0)
+        ls.linestyle.thickness = 1.6
+except Exception as e:  # noqa: BLE001 — outlines are cosmetic, render must go
+    print(f"ANIM: lineset setup skipped ({e})", flush=True)
+    scene.render.use_freestyle = False
 
 # ---------------------------------------------------------- compositor -----
-scene.use_nodes = True
-ct = scene.node_tree
-ct.nodes.clear()
-rl = ct.nodes.new("CompositorNodeRLayers")
-gl = ct.nodes.new("CompositorNodeGlare")
-gl.glare_type = "FOG_GLOW"
-for a, v in (("threshold", 1.4), ("size", 7), ("mix", 0.0),
-             ("quality", "MEDIUM")):
-    if hasattr(gl, a):
-        try:
-            setattr(gl, a, v)
-        except Exception:
-            pass
-for sname, v in (("Threshold", 1.4), ("Size", 7), ("Strength", 0.65)):
-    if sname in gl.inputs:
-        try:
-            gl.inputs[sname].default_value = v
-        except Exception:
-            pass
-comp = ct.nodes.new("CompositorNodeComposite")
-ct.links.new(rl.outputs["Image"], gl.inputs["Image"])
-ct.links.new(gl.outputs["Image"], comp.inputs["Image"])
+try:
+    scene.use_nodes = True
+    ct = scene.node_tree
+    if ct is None:
+        raise RuntimeError("no compositor node tree")
+    ct.nodes.clear()
+    rl = ct.nodes.new("CompositorNodeRLayers")
+    gl = ct.nodes.new("CompositorNodeGlare")
+    gl.glare_type = "FOG_GLOW"
+    for a, v in (("threshold", 1.4), ("size", 7), ("mix", 0.0),
+                 ("quality", "MEDIUM")):
+        if hasattr(gl, a):
+            try:
+                setattr(gl, a, v)
+            except Exception:
+                pass
+    for sname, v in (("Threshold", 1.4), ("Size", 7), ("Strength", 0.65)):
+        if sname in gl.inputs:
+            try:
+                gl.inputs[sname].default_value = v
+            except Exception:
+                pass
+    comp = ct.nodes.new("CompositorNodeComposite")
+    ct.links.new(rl.outputs["Image"], gl.inputs["Image"])
+    ct.links.new(gl.outputs["Image"], comp.inputs["Image"])
+except Exception as e:  # noqa: BLE001 — glow is cosmetic; render raw instead
+    print(f"ANIM: compositor skipped ({e})", flush=True)
+    scene.render.use_compositing = False
 
 # ------------------------------------------------------------- render ------
 scene.frame_set(1)
