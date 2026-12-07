@@ -461,6 +461,14 @@ else:
     raise RuntimeError(
         "ANIM: character .glb missing or too small — v2 requires it")
 
+# Hard guard: if BOTH import methods failed we must NOT render (v2 shipped a
+# character-less video because this was missing — the try/except swallowed the
+# numpy error and the scene happily rendered an empty background).
+if not char_loaded:
+    raise RuntimeError(
+        "ANIM: character import failed — refusing to render a scene with "
+        "no one in it")
+
 # ------------------------------------------------------------- camera ------
 cam_d = bpy.data.cameras.new("Cam")
 cam_d.lens = 35

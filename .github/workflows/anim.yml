@@ -42,7 +42,21 @@ jobs:
         if: steps.chk.outputs.ready == 'true'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq blender ffmpeg
+          # python3-numpy: the glTF importer's mesh module imports numpy —
+          # apt blender runs on system python, which doesn't ship it (v2 bug:
+          # character import silently failed and we posted a scene with no one in it)
+          sudo apt-get install -y -qq blender ffmpeg python3-numpy
+          # fail fast: prove Blender can actually import numpy BEFORE the render
+          if ! blender -b --python-exit-code 1 --python-expr \
+               "import numpy; print('numpy OK', numpy.__version__)"; then
+            echo "apt numpy not visible to Blender — pip fallback"
+            BP=$(blender -b --python-expr "import sys; print('BP='+sys.prefix)" \
+                 2>/dev/null | grep '^BP=' | cut -d= -f2)
+            "$BP/bin/python3" -m ensurepip
+            "$BP/bin/python3" -m pip install -q numpy
+            blender -b --python-exit-code 1 --python-expr \
+              "import numpy; print('numpy OK (pip)', numpy.__version__)"
+          fi
           blender --version | head -1
           ffmpeg -version | head -1
 
@@ -89,10 +103,11 @@ jobs:
           sys.path.insert(0, "scripts")
           import tg
           tg.send_video(int(os.environ["TG_CHAT"]), "/tmp/anim/anim_test.mp4",
-              caption="🎬 Anim v2 — the fair test: real CC0 animated character "
-                      "(toon-shaded), ink outlines, layered sunset mountains, "
-                      "photo grass (Poly Haven CC0), rim light, DOF, glow. "
-                      "10s · 720p · cloud render · $0.")
+              caption="🎬 Anim v3 — the character is finally IN: real CC0 "
+                      "animated character (toon-shaded), ink outlines, layered "
+                      "sunset mountains, photo grass (Poly Haven CC0), rim "
+                      "light, DOF, glow. v2 bug fixed: Blender was missing "
+                      "numpy for the glTF import. 10s · 720p · cloud · $0.")
           print("posted")
           PY
 
