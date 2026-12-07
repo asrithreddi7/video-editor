@@ -10,8 +10,14 @@ WORK="$(dirname "$OUT")"
 mkdir -p "$WORK"
 FPS=24
 
-# 1) video from frames
+# 1) video from frames + BLOOM (v2: replaces the Blender 5.0 compositor glow —
+#    threshold bright pixels, blur, screen-blend back = sun/sky glow, version-proof)
 ffmpeg -y -loglevel error -framerate "$FPS" -i "$FRAMES/f_%04d.png" \
+  -filter_complex "[0:v]split=2[a][b];\
+[b]lutyuv=y='if(gt(val,155),val,0)'[c];\
+[c]gblur=sigma=20[d];\
+[a][d]blend=all_mode=screen:all_opacity=0.5[v]" \
+  -map "[v]" \
   -c:v libx264 -preset medium -crf 19 -pix_fmt yuv420p -movflags +faststart \
   "$WORK/video.mp4"
 

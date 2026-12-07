@@ -46,11 +46,35 @@ jobs:
           blender --version | head -1
           ffmpeg -version | head -1
 
+      - name: Fetch CC0 character + grass texture
+        if: steps.chk.outputs.ready == 'true'
+        run: |
+          mkdir -p /tmp/anim
+          # animated stylized character (three.js examples mirror, verified 200);
+          # fallbacks: Mixamo Xbot, Mixamo Soldier
+          curl -fL --retry 3 --retry-delay 2 -o /tmp/anim/char.glb \
+            "https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/models/gltf/RobotExpressive/RobotExpressive.glb" \
+          || curl -fL --retry 3 -o /tmp/anim/char.glb \
+            "https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/models/gltf/Xbot.glb" \
+          || curl -fL --retry 3 -o /tmp/anim/char.glb \
+            "https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/models/gltf/Soldier.glb"
+          test -s /tmp/anim/char.glb
+          ls -la /tmp/anim/char.glb
+          # real photo grass texture (Poly Haven, CC0, no key needed)
+          curl -fL --retry 3 -o /tmp/anim/grass.jpg \
+            "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/aerial_grass_rock/aerial_grass_rock_diff_2k.jpg"
+          test -s /tmp/anim/grass.jpg
+
       - name: Render (Blender headless, Cycles CPU, 240 frames)
         if: steps.chk.outputs.ready == 'true'
         run: |
           mkdir -p /tmp/anim/frames
-          blender -b -P scripts/anim/scene.py -- --out /tmp/anim/frames
+          # --python-exit-code: without it blender swallows script errors
+          # and exits 0 (would silently ship partial frames)
+          blender -b --python-exit-code 1 -P scripts/anim/scene.py -- \
+            --out /tmp/anim/frames \
+            --char /tmp/anim/char.glb \
+            --grass /tmp/anim/grass.jpg
           ls /tmp/anim/frames | wc -l
 
       - name: Assemble + synthesize audio
@@ -65,10 +89,10 @@ jobs:
           sys.path.insert(0, "scripts")
           import tg
           tg.send_video(int(os.environ["TG_CHAT"]), "/tmp/anim/anim_test.mp4",
-              caption="🎬 Anim spike v1 — 10s · 720p · Blender on a GitHub "
-                      "runner (Cycles CPU + Freestyle outlines). Chibi bounce "
-                      "with squash/stretch, sunset sky, blink, synced boings. "
-                      "Zero assets — every shape is built by code.")
+              caption="🎬 Anim v2 — the fair test: real CC0 animated character "
+                      "(toon-shaded), ink outlines, layered sunset mountains, "
+                      "photo grass (Poly Haven CC0), rim light, DOF, glow. "
+                      "10s · 720p · cloud render · $0.")
           print("posted")
           PY
 
