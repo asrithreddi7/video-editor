@@ -146,6 +146,9 @@ jobs:
           merge-multiple: true
           path: /tmp/anim/frames
 
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
       - name: Verify frame count
         run: |
           C=$(ls /tmp/anim/frames/*.png 2>/dev/null | wc -l)
