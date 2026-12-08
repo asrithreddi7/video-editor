@@ -36,6 +36,9 @@ OUT = ARGS.get("--out", "/tmp/anim/frames")
 CHAR = ARGS.get("--char")
 ANIM = ARGS.get("--anim")       # animation-library GLB (same skeleton)
 GRASS = ARGS.get("--grass")
+# frame slice for parallel shards: --start/--end (defaults = full sequence)
+START = max(1, int(ARGS.get("--start", "1")))
+END = max(START, int(ARGS.get("--end", "240")))
 os.makedirs(OUT, exist_ok=True)
 
 # ---------------------------------------------------------- fresh scene ----
@@ -56,8 +59,8 @@ scene.render.resolution_x = 1280
 scene.render.resolution_y = 720
 scene.render.resolution_percentage = 100
 scene.render.fps = 24
-scene.frame_start = 1
-scene.frame_end = 240
+scene.frame_start = START
+scene.frame_end = END
 scene.render.image_settings.file_format = "PNG"
 scene.render.filepath = os.path.join(OUT, "f_")
 scene.render.film_transparent = False

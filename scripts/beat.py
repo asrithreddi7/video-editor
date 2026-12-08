@@ -129,26 +129,24 @@ def estimate_bpm(flux, fps):
     return float(60.0 * fps / lag_f)
 
 
-def beat_phase(flux, fps, bpm):
-    """Offset (sec) within [0, period) maximizing envelope at beat times."""
-    period = 60.0 / bpm
-    p = period * fps
-    if p < 2 or len(flux) < 4:
+def beat_phase(onsets, period, duration):
+    """Beat offset (sec) within [0, period) from detected onsets.
+
+    Uses the circular mean of (onset mod period) — onsets are already
+    peak-picked to ~frame precision, so this beats raw-envelope scanning
+    (which lagged ~60 ms in tests)."""
+    if period is None or period <= 0 or len(onsets) < 4:
         return None
-    env = flux / (float(flux.max()) + 1e-9)
-    n_beats = int(len(env) / p) + 2
-    offs = np.arange(0.0, p, 0.5)          # half-frame resolution (~11 ms)
-    best_off, best_s = 0.0, -1e18
-    ks = np.arange(n_beats)
-    for off in offs:
-        pos = off + ks * p
-        pos = pos[pos < len(env) - 1]
-        i0 = pos.astype(np.int64)
-        fr = pos - i0
-        s = float((env[i0] * (1 - fr) + env[i0 + 1] * fr).sum())
-        if s > best_s:
-            best_s, best_off = s, off
-    return best_off / fps
+    ang = 2.0 * np.pi * (np.mod(onsets, period) / period)
+    s, c = float(np.sin(ang).mean()), float(np.cos(ang).mean())
+    if s * s + c * c < 1e-6:          # onsets uniformly spread: no phase
+        return None
+    phase = (np.arctan2(s, c) / (2.0 * np.pi)) % 1.0 * period
+    # keep the grid inside the audio: if the implied first beat is at the
+    # very end, shift by one period so beats start inside [0, duration)
+    while phase > duration - 0.05:
+        phase -= period
+    return float(phase % period)
 
 
 def _runs(tags):
@@ -213,7 +211,7 @@ def analyze(path):
     period = None
     if bpm:
         period = round(60.0 / bpm, 5)
-        phase = beat_phase(flux, fps, bpm)
+        phase = beat_phase(onsets, period, duration)
         if phase is not None:
             t = phase
             while t < duration - 0.05:

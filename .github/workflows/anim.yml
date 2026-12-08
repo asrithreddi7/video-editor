@@ -1,52 +1,84 @@
-# anim — Batch 8 spike: 10s Blender test render, fully on the cloud ($0).
+# anim — Batch 8:10s Blender test render, fully on the cloud ($0),
+# now with PARALLEL frame shards (the fix for the 6-hour job limit:
+# a10-min episode =14,400 frames / 20 shards x ~15s = ~3.5h, not ~76h).
 #
-# Proves the whole anime-pipeline foundation in one job:
-#   Blender (apt) -> headless Cycles CPU + Freestyle -> ffmpeg assemble
-#   -> MP4 posted straight to the chat via the existing bot.
-# No Mac, no local installs, no assets — primitives only.
+# Plan -> N frame-shard jobs (each renders its slice, uploads an artifact)
+# -> assemble job (download all, ffmpeg, post to chat).
+# Inputs: frames (total), shards (parallel jobs), scene args fixed below.
 name: anim
 
 on:
   workflow_dispatch:
+    inputs:
+      frames:
+        description: total frames to render
+        default: "240"
+      shards:
+        description: parallel render jobs
+        default: "12"
 
 permissions:
-  contents: read
+    contents: read
 
 # one anim render at a time
 concurrency:
-  group: anim
-  cancel-in-progress: false
+    group: anim
+    cancel-in-progress: false
 
 jobs:
-  render:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    env:
-      TG_TOKEN: ${{ secrets.TG_TOKEN }}
-      TG_CHAT: ${{ secrets.TG_CHAT }}
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+      ready: ${{ steps.chk.outputs.ready }}
+      frames: ${{ steps.m.outputs.frames }}
     steps:
       - name: Configured?
         id: chk
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
         run: |
           if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::anim idle — TG secrets not set yet (normal during setup)"
+            echo "::notice::anim idle — TG secrets not set (normal during setup)"
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Compute shard matrix
+        id: m
+        env:
+          SHARDS: ${{ inputs.shards }}
+          FRAMES: ${{ inputs.frames }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          n = max(1, int(os.environ.get("SHARDS") or "12"))
+          frames = max(1, int(os.environ.get("FRAMES") or "240"))
+          print("frames=%d" % frames)
+          print("matrix=" + json.dumps({"shard": list(range(n))}))
+          PY
+          echo "planned ${{ inputs.frames }} frames over ${{ inputs.shards }} shards"
+
+  render:
+    needs: plan
+    if: needs.plan.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
       - uses: actions/checkout@v4
-        if: steps.chk.outputs.ready == 'true'
 
       - name: Install Blender + ffmpeg
-        if: steps.chk.outputs.ready == 'true'
         run: |
           sudo apt-get update -qq
-          # python3-numpy: the glTF importer's mesh module imports numpy —
-          # apt blender runs on system python, which doesn't ship it (v2 bug:
-          # character import silently failed and we posted a scene with no one in it)
+          # python3-numpy: the glTF importer imports numpy (v2 bug: character
+          # import silently failed without it and we posted an empty scene)
           sudo apt-get install -y -qq blender ffmpeg python3-numpy
-          # fail fast: prove Blender can actually import numpy BEFORE the render
+          # fail fast: prove Blender sees numpy BEFORE rendering
           if ! blender -b --python-exit-code 1 --python-expr \
                "import numpy; print('numpy OK', numpy.__version__)"; then
             echo "apt numpy not visible to Blender — pip fallback"
@@ -57,11 +89,8 @@ jobs:
             blender -b --python-exit-code 1 --python-expr \
               "import numpy; print('numpy OK (pip)', numpy.__version__)"
           fi
-          blender --version | head -1
-          ffmpeg -version | head -1
 
       - name: Fetch grass texture
-        if: steps.chk.outputs.ready == 'true'
         run: |
           mkdir -p /tmp/anim
           # characters + SFX are committed in scripts/anim/assets/ (CC0);
@@ -69,44 +98,93 @@ jobs:
           curl -fL --retry 3 -o /tmp/anim/grass.jpg \
             "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/2k/aerial_grass_rock/aerial_grass_rock_diff_2k.jpg"
           test -s /tmp/anim/grass.jpg
-          ls scripts/anim/assets/kaykit/Characters/gltf/
 
-      - name: Render (Blender headless, Cycles CPU, 240 frames)
-        if: steps.chk.outputs.ready == 'true'
+      - name: Render shard ${{ matrix.shard }}
+        env:
+          TOTAL: ${{ needs.plan.outputs.frames }}
+          SHARDS: ${{ strategy.job-total }}
+          IDX: ${{ matrix.shard }}
         run: |
+          N=${SHARDS:-12}
+          START=$(( IDX * TOTAL / N + 1 ))
+          END=$(( (IDX + 1) * TOTAL / N ))
+          echo "shard $IDX of $N -> frames $START..$END (total $TOTAL)"
           mkdir -p /tmp/anim/frames
+          if [ "$START" -gt "$END" ]; then echo "empty shard, skipping"; exit 0; fi
           # --python-exit-code: without it blender swallows script errors
-          # and exits 0 (would silently ship partial frames)
           blender -b --python-exit-code 1 -P scripts/anim/scene.py -- \
             --out /tmp/anim/frames \
+            --start "$START" --end "$END" \
             --char scripts/anim/assets/kaykit/Characters/gltf/Knight.glb \
             --anim scripts/anim/assets/kaykit/Animations/gltf/Rig_Medium/Rig_Medium_General.glb \
             --grass /tmp/anim/grass.jpg
           ls /tmp/anim/frames | wc -l
 
-      - name: Assemble + synthesize audio
-        if: steps.chk.outputs.ready == 'true'
+      - name: Upload frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.shard }}
+          path: /tmp/anim/frames/*.png
+          retention-days: 1
+          if-no-files-found: ignore
+
+  assemble:
+    needs: [plan, render]
+    if: needs.plan.outputs.ready == 'true' && needs.render.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TG_TOKEN: ${{ secrets.TG_TOKEN }}
+      TG_CHAT: ${{ secrets.TG_CHAT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all frames
+        uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          merge-multiple: true
+          path: /tmp/anim/frames
+
+      - name: Verify frame count
+        run: |
+          C=$(ls /tmp/anim/frames/*.png 2>/dev/null | wc -l)
+          echo "frames received: $C / ${{ needs.plan.outputs.frames }}"
+          test "$C" -eq "${{ needs.plan.outputs.frames }}"
+
+      - name: Assemble + real SFX
         run: bash scripts/anim/build.sh /tmp/anim/frames /tmp/anim/anim_test.mp4 scripts/anim/assets/sfx
 
+      - name: Keep a copy for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: anim-video
+          path: /tmp/anim/anim_test.mp4
+          retention-days: 3
+
       - name: Post to chat
-        if: steps.chk.outputs.ready == 'true'
         run: |
           python3 - <<'PY'
           import os, sys
           sys.path.insert(0, "scripts")
           import tg
           tg.send_video(int(os.environ["TG_CHAT"]), "/tmp/anim/anim_test.mp4",
-              caption="🎬 Anim v4 — real character (KayKit CC0 Knight, "
-                      "toon-shaded, idle animation from the Rig_Medium "
-                      "library), ink outlines, layered sunset mountains, "
-                      "photo grass, rim light, DOF, glow. Real audio now: "
-                      "birdsong/breeze bed + cinematic sub-boom + wind "
-                      "chimes (no more synth boings). 10s · 720p · $0.")
+              caption="🎬 Anim v5 — same scene as v4, now rendered by "
+                      "PARALLEL shards (this is the fix for the 6-hour job "
+                      "limit: 10-min episodes fit as ~20 parallel shards). "
+                      "KayKit Knight, idle animation, ink outlines, "
+                      "birdsong/breeze + sub-boom + chimes. 10s · 720p · $0.")
           print("posted")
           PY
 
-      - name: Failure alert to chat
-        if: failure() && steps.chk.outputs.ready == 'true'
-        env:
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: 'python3 scripts/tgnotify.py "❌ anim run failed — details: $RUN_URL" || true'
+  notify-failure:
+    needs: [plan, render, assemble]
+    if: failure() && needs.plan.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    env:
+      TG_TOKEN: ${{ secrets.TG_TOKEN }}
+      TG_CHAT: ${{ secrets.TG_CHAT }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: 'python3 scripts/tgnotify.py "❌ anim run failed — details: $RUN_URL" || true'
