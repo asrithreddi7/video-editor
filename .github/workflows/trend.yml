@@ -14,6 +14,10 @@ on:
   schedule:
     - cron: "30 4,13 * * *"   # 10:00 & 19:00 IST
   workflow_dispatch:
+    inputs:
+      diag:
+        description: "debug the viral source (no proposal sent)"
+        default: "0"
 
 permissions:
     contents: read
@@ -42,4 +46,6 @@ jobs:
         run: pip install -q yt-dlp
 
       - name: Scout + propose
+        env:
+          DIAG: ${{ github.event.inputs.diag || '0' }}
         run: python3 scripts/trend.py

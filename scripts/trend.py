@@ -112,7 +112,7 @@ VIRAL_QUERIES = ("roblox story", "roblox horror story", "tts story",
                  "meme compilation", "animated story")
 
 
-def viral_search() -> list:
+def viral_search(diag: bool = False) -> list:
     import shutil
     import subprocess
     if not shutil.which("yt-dlp"):
@@ -128,6 +128,9 @@ def viral_search() -> list:
                  "--print", "%(view_count)s|%(title)s",
                  f"ytsearchdate6:{q}"],
                 capture_output=True, text=True, timeout=60)
+            if diag:
+                print(f"[diag] {q!r} rc={r.returncode} "
+                      f"stdout={r.stdout[:200]!r} stderr={r.stderr[:300]!r}")
             for line in r.stdout.splitlines():
                 views, _, title = line.partition("|")
                 try:
@@ -142,6 +145,8 @@ def viral_search() -> list:
                            "age_days": 0, "src": "yt-viral"})
         except (subprocess.SubprocessError, OSError) as e:
             print(f"WARN viral {q}: {str(e)[:120]}")
+    if diag and not out:
+        print(f"[diag] yt-dlp at {shutil.which('yt-dlp')}")
     return out
 
 
@@ -254,6 +259,11 @@ def scout() -> list:
 
 
 def main() -> int:
+    if os.environ.get("DIAG") == "1":
+        # debug mode: show WHY a source returns nothing, propose nothing
+        print("DIAG run — no proposal will be sent")
+        viral_search(diag=True)
+        return 0
     state.clone()
     chat = int(os.environ.get("TG_CHAT", "0") or 0)
     # don't spam: if yesterday's/today's proposal is still waiting for a tap,
