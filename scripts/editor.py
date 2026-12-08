@@ -299,7 +299,8 @@ def handle_video(msg: dict, chat_id: int) -> None:
     print(f"plan sent for {name}")
 
 
-def handle_make(topic: str, chat_id: int, voice: str = None) -> None:
+def handle_make(topic: str, chat_id: int, voice: str = None,
+                auto_render: bool = False, fmt: str = None) -> None:
     """/make <topic> — topic IN, ordinary session OUT.
 
     script (LLM ring) → narration (Kokoro → edge-tts → Piper) → Whisper
@@ -558,12 +559,20 @@ def handle_make(topic: str, chat_id: int, voice: str = None) -> None:
         "created": time.time(),
         "updated": time.time(),
     }
+    if fmt in ("9:16", "16:9", "source"):
+        sess["plan"]["format"] = fmt
     record_plan(sess)
     state.save_session(chat_id, sess)
     push_plan_message(sess, chat_id)
     state.save_session(chat_id, sess)
     state.push(f"/make session: {topic[:60]}")
     print(f"/make plan sent for {topic!r}")
+    if auto_render:
+        # TrendAgent path: the proposal tap WAS the approval — render now.
+        # The plan message above stays as the editable record (reply to
+        # change it, tap ✅ to re-render a new version).
+        print("auto-render: starting")
+        do_render(sess, chat_id)
 
 
 def handle_export(cmd: str, text: str, sess: dict, chat_id: int) -> None:
@@ -943,6 +952,55 @@ def handle_callback(q: dict, chat_id: int) -> None:
         tg.call("answerCallbackQuery", {"callback_query_id": qid})
     except tg.TGError as e:
         print(f"WARN answerCallbackQuery: {e}")
+
+    # ── TrendAgent buttons (proposal written by scripts/trend.py) ──────
+    # Produce → the ordinary /make pipeline (script → narration → real
+    # footage → plan) with auto-render, 9:16. Skip → mark dead, move on.
+    if data in ("tr:ok", "tr:no"):
+        pend = state.load("trends/pending.json") or {}
+        mid = (q.get("message") or {}).get("message_id")
+        if pend.get("status") != "proposed":
+            try:
+                tg.call("editMessageReplyMarkup", {
+                    "chat_id": chat_id, "message_id": mid,
+                    "reply_markup": {"inline_keyboard": []}})
+            except tg.TGError:
+                pass
+            tg.call("sendMessage", {"chat_id": chat_id,
+                                    "text": "that proposal already expired — "
+                                            "next one comes with the next "
+                                            "scout run 🔥"})
+            return
+        if data == "tr:no":
+            pend["status"] = "skipped"
+            pend["updated"] = time.time()
+            state.save("trends/pending.json", pend)
+            state.push("trend skipped")
+            try:
+                tg.call("editMessageText", {
+                    "chat_id": chat_id, "message_id": mid,
+                    "text": "⏭ skipped: "
+                            f"{pend.get('title', '?')}\n\n"
+                            "I'll come back with the next trend."})
+            except tg.TGError as e:
+                print(f"WARN tr:no edit: {e}")
+            return
+        pend["status"] = "producing"
+        pend["updated"] = time.time()
+        state.save("trends/pending.json", pend)
+        state.push(f"trend approved -> produce: {str(pend.get('title'))[:60]}")
+        try:
+            tg.call("editMessageReplyMarkup",
+                    {"chat_id": chat_id, "message_id": mid,
+                     "reply_markup": {"inline_keyboard": []}})
+        except tg.TGError:
+            pass
+        # the concept is a rich topic: title + hook + angle carry the trend
+        topic = (f"{pend.get('title', 'trend video')} — hook: "
+                 f"{pend.get('hook', '')} — {pend.get('concept', '')} "
+                 f"(trend: {pend.get('trend', '')})")
+        handle_make(topic, chat_id, auto_render=True, fmt="9:16")
+        return
 
     sess = state.load_session(chat_id)
 

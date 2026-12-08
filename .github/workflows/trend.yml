@@ -1,0 +1,42 @@
+# trend — TrendAgent scout: the internet -> one video concept -> Telegram.
+#
+# Runs 2x/day (10:00 & 19:00 IST) + manual dispatch. It does NOT render:
+# it proposes ("here's today's trend + concept") with [🎬 Produce] [⏭ Skip]
+# buttons. The editor workflow answers the tap — Produce runs the existing
+# /make pipeline and auto-renders a 9:16 Short to the same chat.
+#
+# Sources are free & keyless (Later roundup, Google Trends RSS). The
+# concept comes from the same free LLM ring the editor already uses.
+
+name: trend
+
+on:
+  schedule:
+    - cron: "30 4,13 * * *"   # 10:00 & 19:00 IST
+  workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: trend
+    cancel-in-progress: false
+
+jobs:
+  scout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TG_TOKEN: ${{ secrets.TG_TOKEN }}
+      TG_CHAT: ${{ secrets.TG_CHAT }}
+      STATE_TOKEN: ${{ secrets.STATE_TOKEN }}
+      STATE_REPO: asrithreddi7/video-editor-state
+      GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+      OPENROUTER_API_KEYS: ${{ secrets.OPENROUTER_API_KEYS }}
+      GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
+      CLOUDFLARE_AI_KEYS: ${{ secrets.CLOUDFLARE_AI_KEYS }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scout + propose
+        run: python3 scripts/trend.py
