@@ -105,14 +105,57 @@ def google_trends(geo: str) -> list:
     return out[:25]
 
 
+# The "what's blowing up in MY lane" layer: recent uploads in the content
+# niches the account actually makes (Roblox/TTS stories, meme formats,
+# faceless explainers), ranked by views. Keyless via yt-dlp.
+VIRAL_QUERIES = ("roblox story", "roblox horror story", "tts story",
+                 "meme compilation", "animated story")
+
+
+def viral_search() -> list:
+    import shutil
+    import subprocess
+    if not shutil.which("yt-dlp"):
+        print("WARN yt-dlp not installed — viral layer skipped")
+        return []
+    out = []
+    for q in VIRAL_QUERIES:
+        try:
+            # count lives in the URL prefix — --playlist-end does NOT work
+            # on search pickups (returns 1 item; verified live)
+            r = subprocess.run(
+                ["yt-dlp", "--flat-playlist",
+                 "--print", "%(view_count)s|%(title)s",
+                 f"ytsearchdate6:{q}"],
+                capture_output=True, text=True, timeout=60)
+            for line in r.stdout.splitlines():
+                views, _, title = line.partition("|")
+                try:
+                    v = int(views)
+                except ValueError:
+                    continue
+                # date-sorted search = recent by construction; flat entries
+                # carry no upload_date (NA), so treat as fresh — views are
+                # the velocity signal, capped in score()
+                out.append({"name": title.strip(), "views": v,
+                           "why": f"{v:,} views (recent upload)",
+                           "age_days": 0, "src": "yt-viral"})
+        except (subprocess.SubprocessError, OSError) as e:
+            print(f"WARN viral {q}: {str(e)[:120]}")
+    return out
+
+
 # ── ranking ──────────────────────────────────────────────────────────────────
 MONEY = ("gift", "worth", "money", "buy", "deal", "product", "wishlist",
          "recommend", "best", "top ", "guide", "shopping", "present",
          "under ", "favorite")
-FACELESS = ("list", "facts", "stages", "things", "story", "history", "why ",
-            "how ", "nobody", "everyone", "sign", "nostalgia", "ranking",
-            "ai ", "tech", "christmas", "year in review", "receipts",
-            "version of", "classic")
+# the account's lanes: gaming story content, meme formats, faceless explainer
+FACELESS = ("list", "facts", "stages", "things", "story", "stories",
+            "history", "why ", "how ", "nobody", "everyone", "sign",
+            "nostalgia", "ranking", "ai ", "tech", "christmas",
+            "year in review", "receipts", "version of", "classic",
+            "roblox", "tts", "horror", "gameplay", "meme", "animation",
+            "part 1", "compilation", "storytime", "voiceover")
 CAMERA = ("outfit", "makeup", "grwm", "haul", "manicure", "facial", "hair",
           "nail", "skincare", "morning routine", "get ready", "fit check")
 
@@ -125,6 +168,9 @@ def score(item: dict) -> float:
     s -= 2.0 * sum(1 for k in CAMERA if k in n)
     age = item.get("age_days", 30)
     s += 3.0 if age <= 7 else (1.5 if age <= 30 else 0.0)
+    v = item.get("views") or 0
+    if v:
+        s += min(3.0, v / 400000.0)        # viral proof, capped
     return round(s, 2)
 
 
@@ -138,6 +184,12 @@ a narrator voice and captions — no on-camera person, no personal photos.
 Rules: ride the trend's format but give it a faceless-friendly subject;
 hook must work in the first 2 seconds; 30-45s video; money angle = share
 and search intent, never spammy.
+The pipeline CAN produce: narrated story videos over stock footage or
+code-drawn animation (the viral TTS-story / Roblox-story format, done as
+our own visuals), list/ranking explainers, meme-audio-driven edits with
+voiceover, lore/facts videos. It CANNOT: use real gameplay clips, show a
+person on camera, or use copyrighted music (trending AUDIO may be
+referenced in the caption/hashtags, not embedded).
 
 Reply with ONLY a JSON object:
 {"trend": "<trend name>",
@@ -171,7 +223,8 @@ def make_concept(ranked: list) -> dict:
 # ── main ─────────────────────────────────────────────────────────────────────
 def scout() -> list:
     items, errors = [], []
-    for fn in (lambda: later_roundup(),
+    for fn in (lambda: viral_search(),
+               lambda: later_roundup(),
                lambda: google_trends("US"),
                lambda: google_trends("IN")):
         try:
@@ -203,6 +256,16 @@ def scout() -> list:
 def main() -> int:
     state.clone()
     chat = int(os.environ.get("TG_CHAT", "0") or 0)
+    # don't spam: if yesterday's/today's proposal is still waiting for a tap,
+    # stay quiet — the editor's ✅ handles it whenever it comes
+    pend0 = state.load("trends/pending.json") or {}
+    if pend0.get("status") == "proposed":
+        age_h = (datetime.datetime.now(datetime.timezone.utc)
+                 - datetime.datetime.fromisoformat(pend0["created"])
+                 ).total_seconds() / 3600 if pend0.get("created") else 99
+        if age_h < 24:
+            print(f"proposal still pending ({age_h:.1f}h old) — no spam")
+            return 0
     ranked = scout()
     if not ranked:
         print("nothing new on the internet — staying quiet")

@@ -38,5 +38,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install yt-dlp (viral-layer source, keyless)
+        run: pip install -q yt-dlp
+
       - name: Scout + propose
         run: python3 scripts/trend.py
