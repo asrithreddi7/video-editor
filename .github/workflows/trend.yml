@@ -43,7 +43,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install yt-dlp (viral-layer source, keyless)
-        run: pip install -q yt-dlp
+        # PINNED: 2026 releases dropped the ytsearchdate<N>: prefix syntax
+        # (verified: "Unsupported url scheme"). 2025.10.14 = tested version.
+        run: pip install -q "yt-dlp==2025.10.14"
 
       - name: Scout + propose
         env:
