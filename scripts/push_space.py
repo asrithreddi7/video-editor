@@ -13,7 +13,7 @@ import tempfile
 
 from huggingface_hub import HfApi
 
-SPACE_ID = "asrithreddi007/voicestudio"
+SPACE_ID = "asrithreddi/voicestudio"  # original owner/account -> original URL restored
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "voicestudio-space")
 REF_URL = "https://huggingface.co/spaces/k2-fsa/OmniVoice"
 
