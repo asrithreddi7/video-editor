@@ -77,7 +77,7 @@ except Exception as e:
         fail(f"create_repo failed: {e2}")
 
 try:
-    api.upload_folder(ref, repo_id=SPACE_ID, repo_type="space")
+    api.upload_folder(repo_id=SPACE_ID, folder_path=ref, repo_type="space")
 except Exception as e:
     fail(f"upload failed: {e}")
 
