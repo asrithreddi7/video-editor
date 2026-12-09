@@ -1,0 +1,25 @@
+# Sync voicestudio-space/ (this repo) -> the Voice Studio Space on HF.
+# Works around the local HF token being read-only: builds via CI with
+# secrets.HF_TOKEN. Run manually (workflow_dispatch) after editing
+# voicestudio-space/.
+name: space-sync
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q huggingface_hub
+      - run: python scripts/push_space.py
